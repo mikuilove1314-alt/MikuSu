@@ -402,9 +402,22 @@ object VsuInjector {
                 // 注入前同步模块配置（规则/开关）：读不到配置 hook 也无效果
                 VsuStore.syncModuleConfig(hostCtx, modPkg)
                 val optDir = File(application.cacheDir, "vsu_xp_opt").apply { mkdirs() }
-                val nativeDir = try {
+                // v0.4.1 模块 native 库：分身内虚拟 PM 查不到模块
+                // nativeLibraryDir（真机 lzlnb.cnm.hook 报
+                // UnsatisfiedLinkError couldn't find libcnm.so，
+                // DexClassLoader native 目录只有 /system/lib64，
+                // 继而 UiTask 初始化 NoClassDefFoundError cnm0.dex）。
+                // 从模块 APK 提取 lib/<abi>/ 下的 .so 到
+                // files/vsu/xp_modules/<pkg>/lib/ 并传给
+                // DexClassLoader，System.loadLibrary 走模块
+                // 类加载器的 native 搜索路径即可命中。
+                val extractedNativeDir = extractModuleNativeLibs(hostCtx, modPkg, apkPaths)
+                val nativeDir = extractedNativeDir ?: try {
                     hostCtx.packageManager.getApplicationInfo(modPkg, 0).nativeLibraryDir
                 } catch (_: Exception) { null }
+                synchronized(loadedModulePkgs) {
+                    if (nativeDir != null) moduleNativeDirs[modPkg] = nativeDir
+                }
                 // base + split APK 一并进 DexClassLoader，避免模块类缺失
                 val loader = DexClassLoader(
                     apkPaths.joinToString(":"), optDir.absolutePath, nativeDir,
@@ -518,6 +531,71 @@ object VsuInjector {
     private val loadedModulePkgs = mutableSetOf<String>()
     private val moduleLoaders = mutableMapOf<String, ClassLoader>()
     private val moduleApkPaths = mutableMapOf<String, List<String>>()
+    private val moduleNativeDirs = mutableMapOf<String, String>()
+
+    /**
+     * 提取模块 APK（base+splits）内 lib/<abi>/ 下的 .so 到
+     * files/vsu/xp_modules/<pkg>/lib/，返回该目录路径；
+     * 无 .so 返回 null。按设备 ABI 优先序取第一个有库的 ABI，
+     * 文件大小一致则跳过重复提取。
+     */
+    private fun extractModuleNativeLibs(
+        hostCtx: Context, modPkg: String, apkPaths: List<String>
+    ): String? {
+        return try {
+            val libDir = File(VsuStore.xpModuleDir(hostCtx, modPkg), "lib")
+                .apply { mkdirs() }
+            val abis = android.os.Build.SUPPORTED_ABIS?.toList()
+                ?: listOf("arm64-v8a", "armeabi-v7a")
+            var chosenAbi: String? = null
+            val extracted = mutableListOf<String>()
+            for (abi in abis) {
+                for (apk in apkPaths) {
+                    try {
+                        java.util.zip.ZipFile(apk).use { zip ->
+                            val entries = zip.entries()
+                            while (entries.hasMoreElements()) {
+                                val e = entries.nextElement()
+                                if (e.isDirectory) continue
+                                val prefix = "lib/$abi/"
+                                if (!e.name.startsWith(prefix)) continue
+                                val fileName = e.name.removePrefix(prefix)
+                                if (fileName.isBlank() || fileName.contains("/")) continue
+                                if (!fileName.endsWith(".so")) continue
+                                val out = File(libDir, fileName)
+                                if (!out.exists() || out.length() != e.size) {
+                                    zip.getInputStream(e).use { input ->
+                                        out.outputStream().use { input.copyTo(it) }
+                                    }
+                                    out.setReadable(true, false)
+                                    out.setExecutable(true, false)
+                                }
+                                if (fileName !in extracted) extracted.add(fileName)
+                                chosenAbi = abi
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        VsuStore.log(hostCtx, "XP 模块 native 提取失败 $modPkg/$apk: ${t.message}")
+                    }
+                }
+                if (extracted.isNotEmpty()) break
+            }
+            if (extracted.isEmpty()) {
+                VsuStore.log(hostCtx, "XP 模块无 native 库 $modPkg（APK 内无 lib/<abi>/ 下的 .so）")
+                null
+            } else {
+                VsuStore.log(
+                    hostCtx,
+                    "XP 模块 native 库已提取 $modPkg abi=$chosenAbi " +
+                        "库=${extracted.joinToString()} -> ${libDir.absolutePath}"
+                )
+                libDir.absolutePath
+            }
+        } catch (t: Throwable) {
+            VsuStore.log(hostCtx, "XP 模块 native 提取异常 $modPkg: ${t.javaClass.simpleName}: ${t.message}")
+            null
+        }
+    }
 
     private fun installModuleContextHook(
         hostCtx: Context, application: Application, modules: List<String>
@@ -591,6 +669,8 @@ object VsuInjector {
                 ai.publicSourceDir = paths.first()
                 if (paths.size > 1) ai.splitSourceDirs = paths.drop(1).toTypedArray()
             }
+            synchronized(loadedModulePkgs) { moduleNativeDirs[modPkg] }
+                ?.let { ai.nativeLibraryDir = it }
             return ai
         }
         override fun createPackageContext(
