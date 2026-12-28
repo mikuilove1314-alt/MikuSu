@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+        xmlns:app="http://schemas.android.com/apk/res-auto">
+
+
+
+    <Preference
+            android:key="app_manager"
+            android:title="@string/app_manager"
+            android:summary="@string/app_manager_summary" />
+
+    <PreferenceCategory app:title="@string/other">
+
+        <Preference
+                android:key="privacy_sandbox"
+                android:title="@string/privacy_sandbox"
+                android:summary="@string/privacy_sandbox_summary" />
+
+        <Preference
+                android:key="app_lock"
+                android:title="@string/app_lock"
+                android:summary="@string/app_lock_summary" />
+
+        <Preference
+                android:key="fake_location"
+                android:title="@string/fake_location"
+                android:summary="@string/fake_location_summary" />
+
+        <Preference
+                android:key="gms_manager"
+                android:title="@string/gms_manager"
+                android:summary="@string/jump_gms"/>
+
+
+
+        <SwitchPreferenceCompat
+                app:key="root_hide"
+                app:title="@string/hide_root" />
+
+        <SwitchPreferenceCompat
+                app:key="daemon_enable"
+                app:title="@string/daemon_enable" />
+
+        <SwitchPreferenceCompat
+                app:key="no_log"
+                app:title="@string/no_log"
+                app:summary="@string/no_log_summary" />
+
+        <SwitchPreferenceCompat
+                app:key="use_vpn_network"
+                app:title="@string/use_vpn_network"
+                app:summary="@string/use_vpn_network_summary" />
+
+        <SwitchPreferenceCompat
+                app:key="disable_flag_secure"
+                app:title="@string/disable_flag_secure"
+                app:summary="@string/disable_flag_secure_summary" />
+
+        <Preference
+                android:key="open_source"
+                android:summary="https://github.com/mikuilove1314-alt/MikuSu"
+                android:title="@string/open_source_path" />
+    </PreferenceCategory>
+
+</PreferenceScreen>
