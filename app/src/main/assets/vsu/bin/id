@@ -1,0 +1,10 @@
+#!/system/bin/sh
+# VSu 虚拟 id：仅在虚拟 su 会话内（PATH 优先）显示 uid=0
+case "$1" in
+  -u) echo 0 ;;
+  -g) echo 0 ;;
+  -un|-nu) echo root ;;
+  -gn|-ng) echo root ;;
+  -G) echo "0" ;;
+  *) echo "uid=0(root) gid=0(root) groups=0(root) context=u:r:su:s0" ;;
+esac

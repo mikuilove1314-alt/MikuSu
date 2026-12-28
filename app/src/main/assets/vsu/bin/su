@@ -1,0 +1,67 @@
+#!/system/bin/sh
+# VSu 虚拟 su：仅在沙盒分身进程内通过 PATH 暴露。
+# 授权策略由宿主写入 $VSU_SU_POLICY（每行 包名=allow|deny），
+# 未决定时拉起宿主授权弹窗并轮询结果文件。授权后以“root 身份”
+# 在虚拟文件系统范围内执行 shell（真实 uid 不变，仅沙盒内有效）。
+PKG="${VSU_PKG:-unknown}"
+POLICY_FILE="${VSU_SU_POLICY:-}"
+REQ_DIR="${VSU_SU_REQ:-/data/local/tmp}"
+BIN_DIR="${VSU_BIN:-}"
+
+CMD=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -c) CMD="$2"; shift 2 ;;
+    -mm|--mount-master|-m|--preserve-environment|-p|-l|--login|-) shift ;;
+    -s|--shell) shift 2 ;;
+    root|shell|system|debug) shift ;;
+    --) shift; CMD="$*"; break ;;
+    *) CMD="$*"; break ;;
+  esac
+done
+
+policy=""
+if [ -n "$POLICY_FILE" ] && [ -f "$POLICY_FILE" ]; then
+  policy=$(grep "^${PKG}=" "$POLICY_FILE" | tail -1 | cut -d= -f2)
+fi
+
+# 只有管理器模式默认允许（不按包名判定，普通添加的 KSU 不是管理器）；
+# Root 模式分身的 su 策略由宿主写入策略文件（切 Root 时默认 allow），
+# 避免弹窗等待导致管理器启动 shell 挂起黑屏
+if [ "${VSU_MGR:-0}" = "1" ]; then policy="allow"; fi
+if [ "$policy" != "allow" ] && [ "$policy" != "deny" ]; then
+  token="$$_$(date +%s)"
+  result="$REQ_DIR/$token.result"
+  rm -f "$result"
+  /system/bin/am start -n io.vsu.app/top.niunaijun.blackboxa.vsu.SuAuthActivity \
+    --es pkg "$PKG" --es token "$token" --es cmd "$CMD" >/dev/null 2>&1
+  i=0
+  while [ $i -lt 20 ]; do
+    if [ -f "$result" ]; then
+      policy=$(cat "$result")
+      rm -f "$result"
+      break
+    fi
+    sleep 0.5
+    i=$((i+1))
+  done
+fi
+
+if [ "$policy" != "allow" ]; then
+  echo "su: Permission denied" >&2
+  exit 1
+fi
+
+export USER=root
+export LOGNAME=root
+export HOME="${VSU_ROOT_HOME:-/data/local/tmp}"
+if [ -n "$BIN_DIR" ]; then
+  export PATH="$BIN_DIR:$PATH"
+fi
+export VSU_ROOT=1
+
+if [ -n "$CMD" ]; then
+  exec /system/bin/sh -c "$CMD"
+else
+  exec /system/bin/sh
+fi

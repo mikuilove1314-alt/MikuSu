@@ -1,0 +1,69 @@
+#!/system/bin/sh
+# VSu 虚拟 pm：仅沙盒内。list 从分身清单读，管理操作转发宿主执行。
+CLONES="${VSU_CLONES:-}"
+REQ_DIR="${VSU_SU_REQ:-/data/local/tmp}"
+mgmt() {
+  token="mgmt$$$(date +%s)"
+  result="$REQ_DIR/$token.result"
+  rm -f "$result"
+  /system/bin/am start -n io.vsu.app/top.niunaijun.blackboxa.vsu.VsuMgmtActivity \
+    --es op "$1" --es pkg "$2" --es from "${VSU_PKG:-unknown}" --es token "$token" >/dev/null 2>&1
+  i=0
+  while [ $i -lt 20 ]; do
+    if [ -f "$result" ]; then cat "$result"; rm -f "$result"; return 0; fi
+    sleep 0.5; i=$((i+1))
+  done
+  echo "VSu: 操作已提交（宿主未及时响应）"
+  return 0
+}
+case "$1" in
+  list)
+    shift
+    # pm list packages 各参数变体：-3/-s/-e/-d/-u/--user N/-f/-U/-i/
+    # --show-versioncode/--apex-only 及尾部包名过滤，全部返回沙盒分身
+    if [ "$1" = "features" ]; then
+      echo "feature:android.software.leanback=false"; exit 0
+    fi
+    [ "$1" = "packages" ] && shift
+    show_path=0; show_uid=0; show_ver=0; pattern=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -f) show_path=1 ;;
+        -U) show_uid=1 ;;
+        --show-versioncode) show_ver=1 ;;
+        --user) shift ;;
+        -*) ;;
+        *) pattern="$1" ;;
+      esac
+      shift
+    done
+    uid=10000
+    emit() {
+      p="$1"
+      if [ -n "$pattern" ]; then
+        case "$p" in *"$pattern"*) ;; *) return ;; esac
+      fi
+      line="package:"
+      [ "$show_path" = "1" ] && line="${line}/data/app/$p/base.apk="
+      line="${line}$p"
+      [ "$show_ver" = "1" ] && line="$line versionCode:1"
+      [ "$show_uid" = "1" ] && line="$line uid:$uid"
+      echo "$line"
+      uid=$((uid+1))
+    }
+    if [ -n "$CLONES" ] && [ -f "$CLONES" ]; then
+      while read -r p; do [ -n "$p" ] && emit "$p"; done < "$CLONES"
+    fi
+    emit "io.vsu.app"
+    ;;
+  path) echo "package:/data/app/$2/base.apk" ;;
+  clear) mgmt clear "$2" ;;
+  enable) mgmt enable "$2" ;;
+  disable|disable-user|disable-until-used) for a in "$@"; do last="$a"; done; mgmt disable "$last" ;;
+  uninstall) mgmt uninstall "$2" ;;
+  install|install-existing) echo "VSu: 请在 VSu 应用内克隆/导入应用" >&2; exit 1 ;;
+  dump) echo "Package [$2] (VSu virtual)"; echo "  versionName=1.0" ;;
+  get-install-location) echo "0[auto]" ;;
+  *) echo "VSu virtual pm: unsupported: $*" >&2; exit 1 ;;
+esac
+exit 0

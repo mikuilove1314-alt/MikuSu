@@ -1,0 +1,8 @@
+#!/system/bin/sh
+# VSu 虚拟 cmd：转发到虚拟 pm/am。
+BIN="${VSU_BIN:-$(dirname "$0")}"
+case "$1" in
+  package) shift; exec "$BIN/pm" "$@" ;;
+  activity) shift; exec "$BIN/am" "$@" ;;
+  *) echo "VSu virtual cmd: unsupported: $*" >&2; exit 1 ;;
+esac

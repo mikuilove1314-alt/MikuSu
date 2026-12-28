@@ -1,0 +1,9 @@
+#!/system/bin/sh
+# VSu 虚拟 mount：只读展示虚拟挂载表，真实挂载不支持（沙盒无内核权限）
+if [ $# -eq 0 ]; then
+  echo "/dev/block/vsu on / type ext4 (rw,seclabel,relatime) [VSu 虚拟文件系统]"
+  echo "tmpfs on /dev type tmpfs (rw,seclabel,nosuid,relatime) [VSu 虚拟]"
+  exit 0
+fi
+echo "mount: VSu 沙盒内不支持真实挂载（无内核权限）" >&2
+exit 1

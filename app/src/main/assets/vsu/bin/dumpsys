@@ -1,0 +1,8 @@
+#!/system/bin/sh
+# VSu 虚拟 dumpsys：最小输出，避免管理器命令挂起。
+case "$1" in
+  package) echo "Packages: (VSu virtual)"; [ -n "$VSU_CLONES" ] && [ -f "$VSU_CLONES" ] && cat "$VSU_CLONES" ;;
+  activity) echo "ACTIVITY MANAGER (VSu virtual)" ;;
+  *) echo "VSu virtual dumpsys: $1" ;;
+esac
+exit 0

@@ -1,0 +1,98 @@
+#!/system/bin/sh
+# VSu 虚拟 ksud：仅沙盒内模拟，供克隆的 KernelSU 管理器查询。
+# 不刷写、不加载内核模块；激活模式 LKM/GKI 由 VSu 设置决定（默认 LKM），
+# root 授权以管理器为准：profile set 同步写入 VSu su 策略。
+POLICY_FILE="${VSU_SU_POLICY:-}"
+REQ_DIR="${VSU_SU_REQ:-/data/local/tmp}"
+
+activation() {
+  if [ -n "${VSU_ACTIVATION:-}" ]; then echo "$VSU_ACTIVATION"; return; fi
+  if [ -n "$POLICY_FILE" ]; then
+    f="$(dirname "$POLICY_FILE")/activation.txt"
+    if [ -f "$f" ]; then head -1 "$f"; return; fi
+  fi
+  echo "lkm"
+}
+MODE=$(activation)
+case "$MODE" in gki|GKI) MODE_LABEL="GKI" ;; *) MODE="lkm"; MODE_LABEL="LKM" ;; esac
+
+policy_of() {
+  p=""
+  if [ -n "$POLICY_FILE" ] && [ -f "$POLICY_FILE" ]; then
+    p=$(grep "^$1=" "$POLICY_FILE" | tail -1 | cut -d= -f2)
+  fi
+  case "$1" in
+    me.weishu.kernelsu|com.rifsxd.ksunext|me.weishu.kernelsu.next) p="allow" ;;
+  esac
+  echo "$p"
+}
+
+sync_grant() {
+  token="mgmt_$(date +%s)_$$"
+  result="$REQ_DIR/$token.result"
+  rm -f "$result"
+  /system/bin/am start -n io.vsu.app/top.niunaijun.blackboxa.vsu.VsuMgmtActivity \
+    --es op "$1" --es pkg "$2" --es from "${VSU_PKG:-unknown}" \
+    --es token "$token" >/dev/null 2>&1
+  i=0
+  while [ $i -lt 20 ]; do
+    if [ -f "$result" ]; then cat "$result"; rm -f "$result"; return 0; fi
+    sleep 0.5; i=$((i+1))
+  done
+  echo "Success"
+  return 0
+}
+
+case "$1" in
+  -V|--version|version)
+    echo "ksud 1.0.1 ($MODE_LABEL, VSu virtual)"
+    ;;
+  module)
+    case "$2" in
+      list) echo "" ;;
+      install|uninstall|enable|disable)
+        echo "VSu: 模块管理请在 VSu 应用的「模块」页操作（XP 模块）" >&2
+        exit 1
+        ;;
+      *) echo "VSu virtual ksud: unsupported module command" >&2; exit 1 ;;
+    esac
+    ;;
+  boot-patch|boot-info|boot-restore|install|uninstall|sepolicy|feature|umount|resetprop)
+    echo "VSu: 虚拟环境不支持此操作（$MODE_LABEL 模式模拟，不真刷写/不改内核）" >&2
+    exit 1
+    ;;
+  profile)
+    shift
+    action="get"; pkg=""; grant=""
+    for a in "$@"; do
+      case "$a" in
+        get|show) action="get" ;;
+        set|update) action="set" ;;
+        allow|true|1|--allow-su|--allow) grant="allow"; action="set" ;;
+        deny|false|0|--deny-su|--deny) grant="deny"; action="set" ;;
+        ask) grant="ask"; action="set" ;;
+        --*) ;;
+        *.*) pkg="$a" ;;
+      esac
+    done
+    if [ -z "$pkg" ]; then echo "{}"; exit 0; fi
+    if [ "$action" = "set" ] && [ -n "$grant" ]; then
+      if [ "${VSU_MGR:-0}" = "1" ]; then
+        sync_grant "su-$grant" "$pkg" >/dev/null
+      fi
+      if [ "$grant" = "allow" ]; then allow_json=true; else allow_json=false; fi
+      echo "{\"name\":\"$pkg\",\"allowSu\":$allow_json}"
+    else
+      p=$(policy_of "$pkg")
+      if [ "$p" = "allow" ]; then allow_json=true; else allow_json=false; fi
+      echo "{\"name\":\"$pkg\",\"allowSu\":$allow_json}"
+    fi
+    ;;
+  debug)
+    echo "VSu virtual ksud debug (sandbox only, mode=$MODE_LABEL)"
+    ;;
+  *)
+    echo "ksud 1.0.1 ($MODE_LABEL, VSu virtual)"
+    ;;
+esac
+exit 0

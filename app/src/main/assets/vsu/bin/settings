@@ -1,0 +1,8 @@
+#!/system/bin/sh
+# VSu 虚拟 settings：只读兜底，避免管理器命令挂起。
+case "$1" in
+  get) echo "null" ;;
+  put|delete) echo "VSu: 虚拟环境不支持修改系统设置" >&2; exit 1 ;;
+  *) echo "" ;;
+esac
+exit 0

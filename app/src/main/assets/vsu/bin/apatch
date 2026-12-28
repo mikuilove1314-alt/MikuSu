@@ -1,0 +1,8 @@
+#!/system/bin/sh
+# VSu 虚拟 apatch：仅沙盒内模拟，供克隆的 APatch 管理器查询。
+case "$1" in
+  -v|--version|version) echo "10763" ;;
+  su) shift; exec "${VSU_BIN:-/system/bin}/su" "$@" ;;
+  *) echo "APatch (VSu virtual, sandbox only)" ;;
+esac
+exit 0

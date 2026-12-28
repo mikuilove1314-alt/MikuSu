@@ -1,0 +1,25 @@
+#!/system/bin/sh
+# VSu 虚拟 magisk：仅沙盒内模拟，供克隆的 Magisk 管理器查询。
+# 不刷写、不改真机；su 转虚拟 su，版本/路径给合理应答。
+case "$1" in
+  -v|--version) echo "28.1" ;;
+  -V) echo "28100" ;;
+  --path) echo "/data/adb/magisk" ;;
+  --preinit-device) echo "/dev/block/bootdevice/by-name/metadata" ;;
+  su) shift; exec "${VSU_BIN:-/system/bin}/su" "$@" ;;
+  --list) echo "" ;;
+  --denylist)
+    case "$2" in
+      status) echo "Denylist is not enforced" ;;
+      ls) echo "" ;;
+      *) echo "Success" ;;
+    esac
+    ;;
+  --sqlite)
+    # Magisk 授权策略走 magisk.db，沙盒内由 VSu su 策略统一管理
+    echo "VSu: 策略由 VSu 管理（沙盒内）" >&2
+    exit 0
+    ;;
+  *) echo "Magisk 28.1 (VSu virtual, sandbox only)" ;;
+esac
+exit 0

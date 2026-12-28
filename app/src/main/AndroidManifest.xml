@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+
+    
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+    <!-- MT 管理器等文件管理器分身需要所有文件访问 -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+
+    <application
+        android:name=".app.App"
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_mikusu_launcher"
+        android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:roundIcon="@mipmap/ic_mikusu_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.BlackBox"
+        android:enableOnBackInvokedCallback="true"
+        tools:targetApi="n">
+        <activity
+            android:name=".view.fake.FollowMyLocationOverlay"
+            android:exported="false" />
+        <activity android:name=".view.setting.SettingActivity"
+            android:enabled="false" />
+        <activity
+            android:name=".view.setting.PrivacyActivity"
+            android:enabled="false"
+            android:exported="false" />
+        <activity
+            android:name=".view.setting.PrivacyAppsActivity"
+            android:enabled="false"
+            android:exported="false" />
+        <activity
+            android:name=".view.lock.LockSettingsActivity"
+            android:enabled="false"
+            android:exported="false" />
+        <activity
+            android:name=".view.lock.LockActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:noHistory="true"
+            android:theme="@style/Theme.BlackBox"
+            android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".view.gms.GmsManagerActivity"
+            android:enabled="false" />
+        <!--
+            Pixel style home screen for the sandbox. It is the app entry point and also offers
+            itself as the system home app. Its "Settings" icon opens SettingActivity; the app
+            manager is available from the settings screen.
+        -->
+        <activity
+            android:name=".view.launcher.LauncherActivity"
+            android:enabled="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode|smallestScreenSize|screenLayout"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:stateNotNeeded="true"
+            android:theme="@style/Theme.BlackBox.Launcher"
+            android:windowSoftInputMode="adjustResize" />
+        <activity-alias
+            android:name=".LauncherDefaultAlias"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_mikusu_launcher"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_mikusu_launcher_round"
+            android:targetActivity=".vsu.VsuMainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity
+            android:name=".view.launcher.LaunchLoadingActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:theme="@style/Theme.BlackBox.Loading" />
+        <activity
+            android:name=".view.main.WelcomeActivity"
+            android:enabled="false"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:theme="@style/WelcomeTheme" />
+        <activity android:name=".view.list.ListActivity"
+            android:enabled="false" />
+        <activity android:name=".view.fake.FakeManagerActivity"
+            android:enabled="false" />
+
+        <activity
+            android:name=".view.main.ShortcutActivity"
+            android:excludeFromRecents="true"
+            android:exported="true" />
+        <activity android:name=".view.main.MainActivity"
+            android:enabled="false"
+            android:exported="false" />
+        <activity
+            android:name=".vsu.VsuMainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.VSu" />
+        <activity
+            android:name=".vsu.VsuMgmtActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <activity
+            android:name=".vsu.SuAuthActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.VSu" />
+    </application>
+</manifest>

@@ -1,0 +1,36 @@
+#!/system/bin/sh
+# VSu 虚拟 am：仅沙盒内，管理操作转发宿主。
+REQ_DIR="${VSU_SU_REQ:-/data/local/tmp}"
+mgmt() {
+  token="mgmt$$$(date +%s)"
+  result="$REQ_DIR/$token.result"
+  rm -f "$result"
+  /system/bin/am start -n io.vsu.app/top.niunaijun.blackboxa.vsu.VsuMgmtActivity \
+    --es op "$1" --es pkg "$2" --es from "${VSU_PKG:-unknown}" --es token "$token" >/dev/null 2>&1
+  i=0
+  while [ $i -lt 20 ]; do
+    if [ -f "$result" ]; then cat "$result"; rm -f "$result"; return 0; fi
+    sleep 0.5; i=$((i+1))
+  done
+  echo "VSu: 操作已提交（宿主未及时响应）"
+  return 0
+}
+case "$1" in
+  force-stop|kill) mgmt force-stop "$2" ;;
+  start)
+    comp=""
+    shift
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -n) comp="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    pkg=$(echo "$comp" | cut -d/ -f1)
+    if [ -n "$pkg" ]; then mgmt launch "$pkg"; else echo "VSu: 缺少组件名" >&2; exit 1; fi
+    ;;
+  broadcast|startservice|start-foreground-service)
+    echo "VSu: 沙盒内不支持此 am 操作" >&2; exit 1 ;;
+  *) echo "VSu virtual am: unsupported: $*" >&2; exit 1 ;;
+esac
+exit 0
