@@ -591,30 +591,59 @@ class VsuMainActivity : AppCompatActivity() {
             VsuStore.setDesktopSlots(this, merged)
             toast("桌面顺序已保存")
         }
-        grid.onSwipePage = { dir ->
-            val target = (desktopPageIndex + dir).coerceIn(0, pageCount - 1)
-            if (target != desktopPageIndex) {
-                desktopPageIndex = target
-                desktopSlideDir = dir
-                showDesktop()
-            } else {
-                grid.animate().translationX(0f).setDuration(180).start()
-            }
-        }
-        grid.setItems(clones.filter { (slots[it.key] ?: 0) / pageSize == page }.map { clone ->
+        // v0.4.7 分页优化：只换网格图标+圆点，不整页重建（不重解壁纸/时钟/边栏），
+        // 图标视图按 key 缓存复用，跟手滑出后平滑滑入，不硬切不卡
+        val iconCache = mutableMapOf<String, View>()
+        fun itemsFor(pg: Int) = clones.filter { (slots[it.key] ?: 0) / pageSize == pg }.map { clone ->
             DesktopGridView.Item(
                 key = clone.key,
                 slot = (slots[clone.key] ?: 0) % pageSize,
-                view = desktopIcon(
-                    clone.displayName, clone.icon, null,
-                    manager = VsuStore.isManager(this, clone.pkg),
-                    labelColor = fg,
-                    onClick = {}, onLong = null
-                ),
+                view = iconCache.getOrPut(clone.key) {
+                    desktopIcon(
+                        clone.displayName, clone.icon, null,
+                        manager = VsuStore.isManager(this, clone.pkg),
+                        labelColor = fg,
+                        onClick = {}, onLong = null
+                    )
+                },
                 onClick = { launchClone(clone) },
                 onMenu = { cloneMenu(clone) }
             )
-        })
+        }
+        var dotsRef: LinearLayout? = null
+        fun refreshDots() {
+            val d = dotsRef ?: return
+            for (i in 0 until d.childCount) {
+                (d.getChildAt(i) as? TextView)?.text =
+                    if (i == desktopPageIndex) "●" else "○"
+            }
+        }
+        fun switchPage(target: Int) {
+            if (target == desktopPageIndex || target !in 0 until pageCount) {
+                grid.animate().translationX(0f).setDuration(200)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+                return
+            }
+            val dir = if (target > desktopPageIndex) 1 else -1
+            desktopPageIndex = target
+            refreshDots()
+            val w = if (grid.width > 0) grid.width.toFloat()
+                else resources.displayMetrics.widthPixels.toFloat()
+            grid.animate().cancel()
+            // 从当前跟手位置继续滑出，再换图标从另一侧滑入
+            grid.animate().translationX(-dir * w * 0.55f).alpha(0.25f)
+                .setDuration(150)
+                .setInterpolator(android.view.animation.AccelerateInterpolator())
+                .withEndAction {
+                    runCatching { grid.setItems(itemsFor(target)) }
+                    grid.translationX = dir * w * 0.55f
+                    grid.animate().translationX(0f).alpha(1f).setDuration(260)
+                        .setInterpolator(android.view.animation.DecelerateInterpolator())
+                        .start()
+                }.start()
+        }
+        grid.onSwipePage = { dir -> switchPage(desktopPageIndex + dir) }
+        grid.setItems(itemsFor(page))
         // 网格占满中间区域，页指示固定在底部不漂移
         col.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f))
         if (clones.isEmpty() || !customWallpaper) {
@@ -802,7 +831,7 @@ class VsuMainActivity : AppCompatActivity() {
                     val dx = ev.rawX - handleDownX; val dy = ev.rawY - handleDownY
                     if (!handleDragging && kotlin.math.hypot(dx, dy) > dp(14)) {
                         handleDragging = true
-                        v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                        runCatching { v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS) }
                     }
                     if (handleDragging) { v.translationX = dx; v.translationY = dy }
                     true
@@ -821,10 +850,18 @@ class VsuMainActivity : AppCompatActivity() {
                         val edge = dists.minByOrNull { it.second }!!.first
                         val frac = if (edge == "left" || edge == "right")
                             cy / dm.heightPixels else cx / dm.widthPixels
-                        VsuStore.setSideHandlePos(this, edge, frac)
-                        VsuStore.log(this, "侧边栏把手移到 $edge frac=$frac")
+                        runCatching {
+                            VsuStore.setSideHandlePos(this, edge, frac)
+                            VsuStore.log(this, "侧边栏把手移到 $edge frac=$frac")
+                        }
                         toast("边栏已移到${when (edge) { "left" -> "左边"; "right" -> "右边"; "top" -> "上边"; else -> "下边" }}")
-                        showDesktop()
+                        // v0.4.7：触摸派发中直接重建桌面会移除正被触摸的把手导致闪退，
+                        // 改 post 到下一帧再重建，并捕获异常只写日志
+                        v.translationX = 0f; v.translationY = 0f
+                        v.post {
+                            runCatching { showDesktop() }
+                                .onFailure { VsuStore.log(this, "侧边栏重建失败 ${it.message}") }
+                        }
                     }
                     handleDragging = false
                     true
@@ -865,15 +902,10 @@ class VsuMainActivity : AppCompatActivity() {
                 setPadding(dp(10), dp(6), dp(10), dp(6))
                 isClickable = true
                 contentDescription = "桌面第${i + 1}页"
-                setOnClickListener {
-                    if (desktopPageIndex != i) {
-                        desktopSlideDir = if (i > desktopPageIndex) 1 else -1
-                        desktopPageIndex = i
-                        showDesktop()
-                    }
-                }
+                setOnClickListener { switchPage(i) }
             })
         }
+        dotsRef = dots
         col.addView(dots)
         root.addView(col, FrameLayout.LayoutParams(-1, -1))
         // 侧边把手与展开面板覆盖在桌面之上、右缘偏上
