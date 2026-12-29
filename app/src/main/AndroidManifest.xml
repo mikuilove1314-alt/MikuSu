@@ -14,6 +14,8 @@
         android:maxSdkVersion="29" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- v0.4.8 分身消息通知转发（与保活通知无关，无保活通知） -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
 
     <application

@@ -6,6 +6,11 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationChannelGroup;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.ComponentName;
+import android.content.Intent;
+import android.os.Bundle;
+import android.util.Log;
 import android.content.Context;
 import android.os.Binder;
 import android.os.Build;
@@ -190,7 +195,16 @@ public class BNotificationManagerService extends IBNotificationManagerService.St
         synchronized (notificationRecord.mIds) {
             notificationRecord.mIds.add(notificationId);
         }
-        mRealNotificationManager.notify(notificationId, notification);
+        // v0.4.8 分身消息通知转发：原通知的图标/渠道属于分身包，
+        // 直接以宿主身份发出会被系统丢弃（QQ 来消息收不到）。
+        // 改为宿主重建通知：独立渠道「分身消息」（与保活通知无关，
+        // 本应用无保活通知），提取标题/正文，点击打开对应分身。
+        try {
+            forwardCloneNotification(notificationId, processByPid.getPackageName(), userId, notification);
+        } catch (Throwable e) {
+            Log.w("MikuSuNotify", "forward failed, fallback raw", e);
+            mRealNotificationManager.notify(notificationId, notification);
+        }
     }
 
     @Override
@@ -295,6 +309,60 @@ public class BNotificationManagerService extends IBNotificationManagerService.St
         if (groupId == null || !groupId.contains(GROUP_BLACK))
             return groupId;
         return groupId.split(GROUP_BLACK)[0];
+    }
+
+    private void forwardCloneNotification(int notificationId, String pkg, int userId, Notification src) {
+        if ((src.flags & Notification.FLAG_FOREGROUND_SERVICE) != 0) {
+            return; // 前台服务通知不转发，避免刷屏
+        }
+        Context ctx = BlackBoxCore.getContext();
+        String channelId = "mikusu_clone_messages";
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel ch = new NotificationChannel(
+                    channelId, "分身消息", NotificationManager.IMPORTANCE_HIGH);
+            ch.setDescription("沙盒分身应用的消息通知");
+            ch.enableVibration(true);
+            mRealNotificationManager.createNotificationChannel(ch);
+        }
+        Bundle ex = src.extras != null ? src.extras : new Bundle();
+        CharSequence title = ex.getCharSequence(Notification.EXTRA_TITLE);
+        CharSequence text = ex.getCharSequence(Notification.EXTRA_BIG_TEXT);
+        if (text == null || text.length() == 0) text = ex.getCharSequence(Notification.EXTRA_TEXT);
+        if (text == null || text.length() == 0) text = ex.getCharSequence(Notification.EXTRA_SUB_TEXT);
+        String appLabel = pkg;
+        try {
+            appLabel = String.valueOf(ctx.getPackageManager()
+                    .getApplicationLabel(ctx.getPackageManager().getApplicationInfo(pkg, 0)));
+        } catch (Throwable ignored) {
+        }
+        if (title == null || title.length() == 0) title = appLabel;
+        if (text == null || text.length() == 0) text = appLabel + " 有新消息";
+        Intent open = new Intent();
+        open.setComponent(new ComponentName(ctx.getPackageName(),
+                "top.niunaijun.blackboxa.vsu.VsuMainActivity"));
+        open.putExtra("vsu_launch_pkg", pkg);
+        open.putExtra("vsu_launch_user", userId);
+        open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent pi = PendingIntent.getActivity(ctx, notificationId, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        int icon = ctx.getApplicationInfo().icon;
+        if (icon == 0) icon = android.R.drawable.sym_action_chat;
+        Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(ctx, channelId)
+                : new Notification.Builder(ctx);
+        Notification n = b.setSmallIcon(icon)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(new Notification.BigTextStyle().bigText(text))
+                .setSubText(appLabel + "（分身）")
+                .setCategory(Notification.CATEGORY_MESSAGE)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .setWhen(src.when > 0 ? src.when : System.currentTimeMillis())
+                .setShowWhen(true)
+                .build();
+        mRealNotificationManager.notify(notificationId, n);
+        Log.i("MikuSuNotify", "forwarded " + pkg + "@" + userId + " title=" + title);
     }
 
     public static int getNotificationId(int userId, int notificationId, String packageName) {

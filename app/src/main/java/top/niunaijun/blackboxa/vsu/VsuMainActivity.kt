@@ -134,6 +134,13 @@ class VsuMainActivity : AppCompatActivity() {
         window.navigationBarColor = BG
         applySystemBars(desktop = true)
         io.execute { try { VsuInjector.ensureBinaries(this) } catch (_: Exception) {} }
+        // v0.4.8 分身消息通知转发需要通知权限（仅分身消息，无保活通知）
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2001)
+        }
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(BG)
@@ -224,6 +231,7 @@ class VsuMainActivity : AppCompatActivity() {
         showLoadingCard()
         refreshAll {
             if (inDesktop) showDesktop()
+            handleNotifyIntent(intent)
             // 每次打开应用加载时自动激活测试（替代手动虚拟终端按钮）
             autoActivationTest { finishLoadingCard() }
         }
@@ -665,9 +673,11 @@ class VsuMainActivity : AppCompatActivity() {
         // 侧边液态玻璃小横条（v0.2.8）：屏幕右缘竖着的把手，
         // 点按或向左滑展开设置/添加/分身/模块，点空白收起。
         // 不占底部空间、不遮挡桌面图标。
-        val sidePanel = LinearLayout(this).apply {
-            orientation = if (sideHorizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+        // v0.4.8：7 个入口（设置/添加/分身/模块+一键冻结/杀进程/重启），
+        // 网格排布避免面板超出屏幕：竖边 2 列、横边 4 列
+        val sidePanel = GridLayout(this).apply {
+            columnCount = if (sideHorizontal) 4 else 2
+            alignmentMode = GridLayout.ALIGN_BOUNDS
             // 白色液态玻璃：半透明白渐变 + 灰色描边包裹 + 大圆角（不用蓝色）
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
@@ -697,7 +707,7 @@ class VsuMainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_HORIZONTAL
                 isClickable = true
                 setOnClickListener { sideBarExpanded = false; onClick() }
-                layoutParams = LinearLayout.LayoutParams(dp(72), dp(84))
+                layoutParams = GridLayout.LayoutParams().apply { width = dp(68); height = dp(80) }
             }
             val tile = FrameLayout(this).apply {
                 background = GradientDrawable(
@@ -738,6 +748,9 @@ class VsuMainActivity : AppCompatActivity() {
         sidePanel.addView(sideIcon("添加", "＋") { showAddPage(false, direct = true) })
         sidePanel.addView(sideIcon("分身", "▦") { showDirect("clones") })
         sidePanel.addView(sideIcon("模块", "⬢") { showDirect("modules") })
+        sidePanel.addView(sideIcon("一键冻结", "❄") { freezeAllClones() })
+        sidePanel.addView(sideIcon("杀进程", "⏹") { killAllClones() })
+        sidePanel.addView(sideIcon("一键重启", "↻") { restartRunningClones() })
         // 侧边小横条把手：细一点、短一点，透明液态玻璃 + 灰色描边包裹
         val sideHandle = TextView(this).apply {
             text = when (sideEdge) {
@@ -912,7 +925,7 @@ class VsuMainActivity : AppCompatActivity() {
         // （bottomMargin 使 CENTER_VERTICAL 整体上移约 72dp，
         // 不再太靠近屏幕中间；把手与面板同偏移保持中心对齐）
         val dm = resources.displayMetrics
-        val panelLong = dp(364); val panelShort = dp(92)
+        val panelLong = if (sideHorizontal) dp(292) else dp(352); val panelShort = dp(92)
         root.addView(sidePanel, FrameLayout.LayoutParams(-2, -2).apply {
             when (sideEdge) {
                 "left" -> { gravity = Gravity.START or Gravity.TOP; leftMargin = dp(10)
@@ -1117,7 +1130,18 @@ class VsuMainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (::pageBox.isInitialized) refreshAll { showDesktop() }
+        if (::pageBox.isInitialized) refreshAll { showDesktop(); handleNotifyIntent(intent) }
+    }
+
+    /** v0.4.8 点击分身消息通知：打开对应分身。 */
+    private fun handleNotifyIntent(intent: Intent?) {
+        val pkg = intent?.getStringExtra("vsu_launch_pkg") ?: return
+        val userId = intent.getIntExtra("vsu_launch_user", 0)
+        intent.removeExtra("vsu_launch_pkg")
+        val clone = clones.firstOrNull { it.pkg == pkg && it.userId == userId }
+            ?: clones.firstOrNull { it.pkg == pkg } ?: return
+        VsuStore.log(this, "通知点击打开分身 ${clone.key}")
+        launchClone(clone)
     }
 
     /**
@@ -1891,6 +1915,10 @@ class VsuMainActivity : AppCompatActivity() {
             toast("该分身已被管理器禁用，长按菜单可重新启用")
             return
         }
+        if (VsuStore.isFrozen(this, clone.key)) {
+            toast("该分身已冻结，长按菜单可解冻")
+            return
+        }
         // MT 管理器等文件管理器需要所有文件访问，MikuSu 未获授权时
         // 分身内存储检查会失败/闪退，先引导授权（可继续启动）。
         if (clone.pkg in HARD_CLONE_APPS &&
@@ -2117,10 +2145,78 @@ class VsuMainActivity : AppCompatActivity() {
         }
     }
 
+    // ---- v0.4.8 分身进程操作：冻结/杀进程/重启（单个与一键全部） ----
+    private fun runningClones(): List<CloneApp> = clones.filter {
+        try { BlackBoxCore.isRunningApplication(it.pkg, it.userId) } catch (_: Exception) { false }
+    }
+
+    private fun stopClone(clone: CloneApp) {
+        try { BlackBoxCore.get().stopPackage(clone.pkg, clone.userId) } catch (_: Exception) {}
+    }
+
+    private fun killSingleClone(clone: CloneApp) {
+        io.execute { stopClone(clone); VsuStore.log(this, "杀死进程 ${clone.key}") }
+        toast("已杀死 ${clone.displayName} 进程")
+    }
+
+    private fun setCloneFrozen(clone: CloneApp, freeze: Boolean) {
+        VsuStore.setFrozen(this, clone.key, freeze)
+        if (freeze) io.execute { stopClone(clone) }
+        VsuStore.log(this, "${if (freeze) "冻结" else "解冻"}分身 ${clone.key}")
+        toast(if (freeze) "已冻结 ${clone.displayName}（长按可解冻）" else "已解冻 ${clone.displayName}")
+        refreshAll { if (inDesktop) showDesktop() }
+    }
+
+    private fun restartSingleClone(clone: CloneApp) {
+        if (VsuStore.isFrozen(this, clone.key)) { toast("该分身已冻结，先解冻再重启"); return }
+        toast("正在重启 ${clone.displayName}…")
+        io.execute {
+            stopClone(clone); Thread.sleep(500)
+            ui.post { launchClone(clone) }
+        }
+    }
+
+    private fun freezeAllClones() {
+        val targets = clones.filter { !VsuStore.isFrozen(this, it.key) }
+        if (targets.isEmpty()) { toast("没有可冻结的分身"); return }
+        targets.forEach { VsuStore.setFrozen(this, it.key, true) }
+        io.execute { targets.forEach { stopClone(it) } }
+        VsuStore.log(this, "一键冻结 ${targets.size} 个分身")
+        toast("已一键冻结 ${targets.size} 个分身（长按单个可解冻）")
+        refreshAll { if (inDesktop) showDesktop() }
+    }
+
+    private fun killAllClones() {
+        io.execute {
+            val running = runningClones()
+            running.forEach { stopClone(it) }
+            VsuStore.log(this, "一键杀进程 ${running.size} 个运行中分身")
+            ui.post { toast(if (running.isEmpty()) "没有运行中的分身" else "已杀死 ${running.size} 个分身进程") }
+        }
+    }
+
+    private fun restartRunningClones() {
+        io.execute {
+            val running = runningClones().filter { !VsuStore.isFrozen(this, it.key) }
+            if (running.isEmpty()) { ui.post { toast("没有运行中的分身可重启") }; return@execute }
+            running.forEach { stopClone(it) }
+            Thread.sleep(600)
+            VsuStore.log(this, "一键重启 ${running.size} 个运行中分身")
+            ui.post {
+                toast("正在重启 ${running.size} 个分身…")
+                running.forEach { launchClone(it) }
+            }
+        }
+    }
+
     private fun cloneMenu(clone: CloneApp) {
         val mode = VsuStore.mode(this, clone.pkg)
+        val frozen = VsuStore.isFrozen(this, clone.key)
         val items = arrayOf(
             "启动分身",
+            "重启分身",
+            "杀死进程",
+            if (frozen) "解冻分身" else "冻结分身",
             if (mode == VsuStore.MODE_ROOT) "切换为干净模式" else "切换为 Root 模式（暴露虚拟 su）",
             if (VsuStore.isManager(this, clone.pkg)) "关闭管理器模式" else "开启管理器模式（克隆管理器）",
             "XP 模块启用管理",
@@ -2132,7 +2228,10 @@ class VsuMainActivity : AppCompatActivity() {
         vsuSheet(clone.name, items = items.toList()) { which, _ ->
                 when (which) {
                     0 -> launchClone(clone)
-                    1 -> {
+                    1 -> restartSingleClone(clone)
+                    2 -> killSingleClone(clone)
+                    3 -> setCloneFrozen(clone, !frozen)
+                    4 -> {
                         val newMode = if (mode == VsuStore.MODE_ROOT)
                             VsuStore.MODE_CLEAN else VsuStore.MODE_ROOT
                         VsuStore.setMode(this, clone.pkg, newMode)
@@ -2146,22 +2245,22 @@ class VsuMainActivity : AppCompatActivity() {
                             "已切换 Root 模式，分身已自动重启（数据保留）" else "已切换干净模式，分身已自动重启（数据保留）")
                         refreshAll { refreshToTab(1) }
                     }
-                    2 -> {
+                    5 -> {
                         val on = !VsuStore.isManager(this, clone.pkg)
                         io.execute { applyManagerMode(clone.pkg, on); restartClone(clone.pkg) }
                         toast(if (on) "已开启管理器模式，分身已自动重启（数据保留）" else "已关闭管理器模式，分身已自动重启（数据保留）")
                         refreshAll { refreshToTab(1) }
                     }
-                    3 -> xpEnableDialog(clone)
-                    4 -> suPolicyDialog(clone)
-                    5 -> confirm("清除数据", "清除「${clone.name}」分身的全部数据？") {
+                    6 -> xpEnableDialog(clone)
+                    7 -> suPolicyDialog(clone)
+                    8 -> confirm("清除数据", "清除「${clone.name}」分身的全部数据？") {
                         io.execute {
                             try { BlackBoxCore.get().clearPackage(clone.pkg, clone.userId) } catch (_: Exception) {}
                             VsuStore.clearWebViewData(this, clone.pkg)
                             ui.post { toast("已清除") }
                         }
                     }
-                    6 -> confirm("删除分身", "删除「${clone.name}」分身及其数据？") {
+                    9 -> confirm("删除分身", "删除「${clone.name}」分身及其数据？") {
                         io.execute {
                             try { BlackBoxCore.get().uninstallPackageAsUser(clone.pkg, clone.userId) } catch (_: Exception) {}
                             if (clones.none { it.pkg == clone.pkg && it.userId != clone.userId }) {
@@ -2172,7 +2271,7 @@ class VsuMainActivity : AppCompatActivity() {
                             ui.post { refreshAll { refreshToTab(1) } }
                         }
                     }
-                    7 -> vsuSheet(
+                    10 -> vsuSheet(
                         clone.name,
                         "包名：${clone.pkg}\n模式：${if (mode == VsuStore.MODE_ROOT) "Root" else "干净"}\n" +
                             "su 策略：${suPolicyText(clone.pkg)}\n" +

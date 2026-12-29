@@ -370,6 +370,11 @@ object VsuStore {
     fun setDisabled(ctx: Context, pkg: String, on: Boolean) =
         put(ctx, "disabled.$pkg", if (on) "1" else "0")
 
+    // ---- 分身冻结状态（v0.4.8：冻结=停进程+禁止启动，解冻恢复；按分身 key 区分多开） ----
+    fun isFrozen(ctx: Context, key: String): Boolean = get(ctx, "frozen.$key") == "1"
+    fun setFrozen(ctx: Context, key: String, on: Boolean) =
+        put(ctx, "frozen.$key", if (on) "1" else "0")
+
     /** 分身包名清单文件，供虚拟 shell 的 pm list packages 读取。 */
     fun cloneListFile(ctx: Context) = File(dir(ctx), "clones.txt")
     fun writeCloneList(ctx: Context, pkgs: List<String>) {
