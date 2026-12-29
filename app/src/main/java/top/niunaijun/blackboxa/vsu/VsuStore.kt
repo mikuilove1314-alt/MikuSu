@@ -153,9 +153,24 @@ object VsuStore {
         )) {
             copyFiles(File(base), "外部存储")
         }
+        // v0.4.2 自动默认配置：同步不到时自动生成默认 prefs 镜像，
+        // 不要求用户手动克隆模块设规则。模块读到空 map 走自身默认值
+        // 继续运行，而不是因配置文件不存在直接放弃初始化。
+        if (prefs == 0) {
+            try {
+                val def = File(xpPrefsDir(ctx, modulePkg), modulePkg + "_preferences.xml")
+                if (!def.exists()) {
+                    def.writeText("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map />\n")
+                    def.setReadable(true, false)
+                }
+                xpConfigDir(ctx, modulePkg)
+                File(xpConfigDir(ctx, modulePkg), "files").mkdirs()
+            } catch (_: Exception) {
+            }
+        }
         val summary = if (prefs == 0 && files == 0) {
-            "未同步到配置（宿主私有目录无权限且模块未克隆进沙盒；" +
-                "请把模块也克隆进沙盒，在沙盒内打开模块设置规则后再同步）"
+            "未同步到宿主配置，已自动生成默认配置镜像（模块按默认开关运行；" +
+                "如需自定义规则可克隆模块进沙盒设置后再同步）"
         } else {
             "已同步 prefs=$prefs files=$files 来源=${sources.joinToString()}"
         }

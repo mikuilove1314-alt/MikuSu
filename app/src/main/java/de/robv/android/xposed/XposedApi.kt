@@ -101,6 +101,9 @@ object XposedBridge {
     @JvmField
     var logListener: ((String) -> Unit)? = null
 
+    @JvmField val XPOSED_BRIDGE_VERSION: Int = 82
+    @JvmStatic fun getXposedVersion(): Int = 82
+
     @JvmStatic
     fun log(text: String) {
         Log.i(TAG, text)
@@ -113,6 +116,9 @@ object XposedBridge {
         try { logListener?.invoke("XP异常: ${t.javaClass.simpleName}: ${t.message}") }
         catch (_: Throwable) {}
     }
+
+    /** 已成功注册的 hook 总数（v0.4.2 入口诊断：模块入口调用前后对比增量）。 */
+    @Volatile @JvmField var hookCount: Int = 0
 
     @JvmStatic
     fun hookMethod(hookMethod: Member, callback: XC_MethodHook): XC_MethodHook.Unhook {
@@ -172,6 +178,7 @@ object XposedBridge {
         }
         val unhook = try {
             Pine.hook(hookMethod, pineHook).also {
+                hookCount++
                 log("hook 成功: ${hookMethod.declaringClass.name}#${hookMethod.name}")
             }
         } catch (t: Throwable) {

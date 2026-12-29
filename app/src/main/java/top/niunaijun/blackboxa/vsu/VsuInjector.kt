@@ -427,6 +427,25 @@ object VsuInjector {
                     moduleLoaders[modPkg] = loader
                     moduleApkPaths[modPkg] = apkPaths
                 }
+                // LiteBox 适配（cn.lzlnb.litebox v0.4.231，QQ 设置→LiteBox 入口）：
+                // 预加载模块 native 核心库、确保配置/缓存目录可写，
+                // 入口在 QQ 主进程注册设置入口 hook；完整重启分身生效。
+                if (modPkg == "cn.lzlnb.litebox") {
+                    try {
+                        File(VsuStore.xpConfigDir(hostCtx, modPkg), "files").mkdirs()
+                        File(VsuStore.xpConfigDir(hostCtx, modPkg), "cache").mkdirs()
+                        val core = nativeDir?.let { File(it, "liblitebox-core.so") }
+                        if (core != null && core.exists()) {
+                            System.load(core.absolutePath)
+                            VsuStore.log(hostCtx, "LiteBox 适配 native 核心已预加载 ${core.name}")
+                        } else {
+                            VsuStore.log(hostCtx, "LiteBox 适配 native 核心未找到 nativeDir=$nativeDir")
+                        }
+                    } catch (t: Throwable) {
+                        VsuStore.log(hostCtx, "LiteBox 适配预加载失败: ${t.javaClass.simpleName}: ${t.message}")
+                    }
+                    VsuStore.log(hostCtx, "LiteBox 适配 目标=$pkg 进程=$processName 入口=QQ设置→LiteBox（勾选QQ后完整重启分身生效）")
+                }
                 for (clsName in initClasses) {
                     try {
                         val clazz = loader.loadClass(clsName)
@@ -436,6 +455,9 @@ object VsuInjector {
                             continue
                         }
                         var handled = false
+                        val hooksBefore = XposedBridge.hookCount
+                        val entryT0 = System.currentTimeMillis()
+                        VsuStore.log(hostCtx, "XP 入口调用开始 $modPkg/$clsName -> $pkg 进程=$processName")
                         if (instance is IXposedHookZygoteInit) {
                             val sp = IXposedHookZygoteInit.StartupParam().apply {
                                 modulePath = apkPath; startsSystemServer = false
@@ -453,8 +475,12 @@ object VsuInjector {
                             }
                             instance.handleLoadPackage(lp)
                             handled = true
+                            val delta = XposedBridge.hookCount - hooksBefore
                             Log.i(TAG, "XP 模块已加载 $modPkg/$clsName -> $pkg")
-                            VsuStore.log(hostCtx, "XP 模块已加载 $modPkg -> $pkg（旧式 API）")
+                            VsuStore.log(hostCtx, "XP 模块已加载 $modPkg -> $pkg（旧式 API）" +
+                                " 入口耗时=${System.currentTimeMillis() - entryT0}ms 新增hook=$delta" +
+                                if (delta == 0) "（入口未注册hook，可能等Application.onCreate或配置开关关闭）" else "")
+                            if (delta == 0) scheduleDeferredHookCheck(hostCtx, modPkg, pkg)
                         }
                         if (!handled) {
                             // 新式 libxposed 入口：onModuleLoaded/onPackageLoaded/onPackageReady
@@ -462,7 +488,9 @@ object VsuInjector {
                                 instance, hostCtx, pkg, processName, application
                             )
                             if (handled) {
-                                VsuStore.log(hostCtx, "XP 模块已加载 $modPkg -> $pkg（新式 libxposed）")
+                                val delta = XposedBridge.hookCount - hooksBefore
+                                VsuStore.log(hostCtx, "XP 模块已加载 $modPkg -> $pkg（新式 libxposed）新增hook=$delta")
+                                if (delta == 0) scheduleDeferredHookCheck(hostCtx, modPkg, pkg)
                             }
                         }
                         if (!handled) {
@@ -476,7 +504,8 @@ object VsuInjector {
                         Log.e(TAG, "XP 模块入口失败 $modPkg/$clsName", t)
                         VsuStore.log(
                             hostCtx,
-                            "XP 模块入口失败 $modPkg: ${t.javaClass.simpleName}: ${t.message}"
+                            "XP 模块入口失败 $modPkg/$clsName: ${t.javaClass.name}: ${t.message}\n" +
+                                Log.getStackTraceString(t).take(1200)
                         )
                     }
                 }
@@ -488,6 +517,20 @@ object VsuInjector {
                 )
             }
         }
+    }
+
+    /** 入口未立即注册 hook 时，Application.onCreate 后再核查一次并写诊断。 */
+    private fun scheduleDeferredHookCheck(hostCtx: Context, modPkg: String, pkg: String) {
+        val before = XposedBridge.hookCount
+        Thread {
+            try {
+                Thread.sleep(6000)
+                val delta = XposedBridge.hookCount - before
+                VsuStore.log(hostCtx, "XP 入口延迟核查 $modPkg -> $pkg 6秒后新增hook=$delta" +
+                    if (delta == 0) "（模块仍未运行：可能配置开关默认关、只认主进程、或等模块自身设置开启）" else "（模块已延迟注册hook，正在运行）")
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true }.start()
     }
 
     /**
@@ -926,6 +969,8 @@ object VsuInjector {
                         }
                     } else null
                 }
+                method.name == "getRemotePreferences" || method.name == "getSharedPreferences" ->
+                    ModulePrefs(File(VsuStore.xpPrefsDir(hostCtx, pkg), "remote_preferences.xml"))
                 method.name.contains("packageName", true) -> pkg
                 method.name.contains("processName", true) -> processName
                 method.name.contains("classLoader", true) -> application.classLoader
