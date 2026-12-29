@@ -427,22 +427,19 @@ object VsuInjector {
                     moduleLoaders[modPkg] = loader
                     moduleApkPaths[modPkg] = apkPaths
                 }
-                // LiteBox 适配（cn.lzlnb.litebox v0.4.231，QQ 设置→LiteBox 入口）：
-                // 预加载模块 native 核心库、确保配置/缓存目录可写，
-                // 入口在 QQ 主进程注册设置入口 hook；完整重启分身生效。
+                // v0.4.3 回滚 v0.4.2 LiteBox native 预加载：真机 QQ
+                // 静默退出（心跳=false 进程存活=false），上一版能进。
+                // System.load 触发 native 初始化若 abort 无法捕获，
+                // 改懒加载：只确保目录、记录核心库就绪，模块入口
+                // 自行 loadLibrary 时走 DexClassLoader native 路径。
                 if (modPkg == "cn.lzlnb.litebox") {
                     try {
                         File(VsuStore.xpConfigDir(hostCtx, modPkg), "files").mkdirs()
                         File(VsuStore.xpConfigDir(hostCtx, modPkg), "cache").mkdirs()
                         val core = nativeDir?.let { File(it, "liblitebox-core.so") }
-                        if (core != null && core.exists()) {
-                            System.load(core.absolutePath)
-                            VsuStore.log(hostCtx, "LiteBox 适配 native 核心已预加载 ${core.name}")
-                        } else {
-                            VsuStore.log(hostCtx, "LiteBox 适配 native 核心未找到 nativeDir=$nativeDir")
-                        }
+                        VsuStore.log(hostCtx, "LiteBox 适配 native 核心懒加载 coreExists=${core?.exists()} nativeDir=$nativeDir")
                     } catch (t: Throwable) {
-                        VsuStore.log(hostCtx, "LiteBox 适配预加载失败: ${t.javaClass.simpleName}: ${t.message}")
+                        VsuStore.log(hostCtx, "LiteBox 适配目录准备失败: ${t.javaClass.simpleName}: ${t.message}")
                     }
                     VsuStore.log(hostCtx, "LiteBox 适配 目标=$pkg 进程=$processName 入口=QQ设置→LiteBox（勾选QQ后完整重启分身生效）")
                 }
