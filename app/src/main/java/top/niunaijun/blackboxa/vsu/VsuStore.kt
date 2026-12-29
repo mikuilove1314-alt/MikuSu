@@ -344,6 +344,19 @@ object VsuStore {
         )
     }
 
+    // ---- 侧边栏把手位置（v0.4.6）：edge:frac，edge=left/right/top/bottom ----
+    fun sideHandlePos(ctx: Context): Pair<String, Float> {
+        val raw = get(ctx, "desktop.sidehandle", "right:0.42")
+        val i = raw.lastIndexOf(':')
+        if (i <= 0) return "right" to 0.42f
+        val edge = raw.substring(0, i)
+        val frac = raw.substring(i + 1).toFloatOrNull()?.coerceIn(0.05f, 0.95f) ?: 0.42f
+        return (if (edge in listOf("left", "right", "top", "bottom")) edge else "right") to frac
+    }
+
+    fun setSideHandlePos(ctx: Context, edge: String, frac: Float) =
+        put(ctx, "desktop.sidehandle", "$edge:${frac.coerceIn(0.05f, 0.95f)}")
+
     // ---- 自定义桌面壁纸（v0.2.7） ----
     fun wallpaperFile(ctx: Context) = File(dir(ctx), "wallpaper.jpg")
     fun hasWallpaper(ctx: Context): Boolean =

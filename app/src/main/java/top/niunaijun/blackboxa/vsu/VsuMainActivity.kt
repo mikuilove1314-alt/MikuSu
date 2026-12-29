@@ -104,6 +104,7 @@ class VsuMainActivity : AppCompatActivity() {
     private var xpModules: List<XpModule> = emptyList()
     private var cloneAsManager = false
     private var desktopPageIndex = 0
+    private var desktopSlideDir = 0
     // v0.2.8 加载卡片弹窗：进入桌面/分身/添加时列表未就绪先转圈，
     // 加载完成变「加载完成」短暂显示后消失
     private var appsLoaded = false
@@ -477,8 +478,16 @@ class VsuMainActivity : AppCompatActivity() {
         subPageBox.visibility = View.GONE
         subPageBox.removeAllViews()
         desktopBox.removeAllViews()
-        desktopBox.addView(desktopPage(), FrameLayout.LayoutParams(-1, -1))
+        val pageView = desktopPage()
+        desktopBox.addView(pageView, FrameLayout.LayoutParams(-1, -1))
         desktopBox.visibility = View.VISIBLE
+        if (desktopSlideDir != 0) {
+            val dir = desktopSlideDir; desktopSlideDir = 0
+            pageView.translationX = dir * resources.displayMetrics.widthPixels * 0.35f
+            pageView.alpha = 0.4f
+            pageView.animate().translationX(0f).alpha(1f).setDuration(240)
+                .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        }
     }
 
     /**
@@ -493,6 +502,9 @@ class VsuMainActivity : AppCompatActivity() {
         val dark = bmp != null && wallpaperDark
         val fg = if (dark) Color.WHITE else TEXT
         val fgSub = if (dark) Color.argb(220, 255, 255, 255) else SUB
+        // v0.4.6：侧边栏把手可拖到任意一边（左/右/上/下）任意位置，持久化
+        val (sideEdge, sideFrac) = VsuStore.sideHandlePos(this)
+        val sideHorizontal = sideEdge == "top" || sideEdge == "bottom"
         val root = FrameLayout(this).apply {
             clipChildren = false
             clipToPadding = false
@@ -521,7 +533,11 @@ class VsuMainActivity : AppCompatActivity() {
             clipChildren = false
             clipToPadding = false
             // 壁纸延伸到状态栏下方，内容避开状态栏高度
-            setPadding(dp(18), statusBarHeight() + dp(18), dp(54), dp(8))
+            setPadding(
+                if (sideEdge == "left") dp(54) else dp(18),
+                statusBarHeight() + dp(18),
+                if (sideEdge == "right") dp(54) else dp(18), dp(8)
+            )
         }
         // 时钟小部件（系统桌面风格：大时间 + 日期星期 + 状态行）
         val now = java.util.Calendar.getInstance()
@@ -561,7 +577,12 @@ class VsuMainActivity : AppCompatActivity() {
             }
         }
         val pageSize = 20
-        val pageCount = maxOf(2, ((slots.values.maxOrNull() ?: 0) + pageSize) / pageSize)
+        // v0.4.6 多页面：一页 20 个放满自动多一页，左滑进右边新页；
+        // 页数随分身/槽位增长，圆点同步（至少 2 页可滑）
+        val maxSlot = slots.values.maxOrNull() ?: -1
+        val lastPage = if (maxSlot < 0) 0 else maxSlot / pageSize
+        val lastPageFull = clones.count { (slots[it.key] ?: 0) / pageSize == lastPage } >= pageSize
+        val pageCount = maxOf(2, lastPage + 1 + if (lastPageFull) 1 else 0)
         if (desktopPageIndex >= pageCount) desktopPageIndex = pageCount - 1
         val page = desktopPageIndex
         val grid = DesktopGridView(this, cols = 4, rows = 5) { newSlots ->
@@ -574,7 +595,10 @@ class VsuMainActivity : AppCompatActivity() {
             val target = (desktopPageIndex + dir).coerceIn(0, pageCount - 1)
             if (target != desktopPageIndex) {
                 desktopPageIndex = target
-                refreshAll { refreshToTab(0) }
+                desktopSlideDir = dir
+                showDesktop()
+            } else {
+                grid.animate().translationX(0f).setDuration(180).start()
             }
         }
         grid.setItems(clones.filter { (slots[it.key] ?: 0) / pageSize == page }.map { clone ->
@@ -596,7 +620,7 @@ class VsuMainActivity : AppCompatActivity() {
         if (clones.isEmpty() || !customWallpaper) {
             // 底部提示：原来那种灰色小字，不要蓝色条（太碍眼）
             col.addView(TextView(this).apply {
-                text = "点击右侧边栏进入设置 / 添加应用"
+                text = "点击边栏进入设置 / 添加应用 · 拖动边栏可换位置"
                 textSize = 12f; setTextColor(fgSub)
                 gravity = Gravity.CENTER
                 setPadding(dp(16), dp(6), dp(16), dp(10))
@@ -613,8 +637,8 @@ class VsuMainActivity : AppCompatActivity() {
         // 点按或向左滑展开设置/添加/分身/模块，点空白收起。
         // 不占底部空间、不遮挡桌面图标。
         val sidePanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
+            orientation = if (sideHorizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
             // 白色液态玻璃：半透明白渐变 + 灰色描边包裹 + 大圆角（不用蓝色）
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
@@ -687,7 +711,9 @@ class VsuMainActivity : AppCompatActivity() {
         sidePanel.addView(sideIcon("模块", "⬢") { showDirect("modules") })
         // 侧边小横条把手：细一点、短一点，透明液态玻璃 + 灰色描边包裹
         val sideHandle = TextView(this).apply {
-            text = "‹"
+            text = when (sideEdge) {
+                "left" -> "›"; "top" -> "⌄"; "bottom" -> "⌃"; else -> "‹"
+            }
             textSize = 18f
             gravity = Gravity.CENTER
             includeFontPadding = false
@@ -709,7 +735,7 @@ class VsuMainActivity : AppCompatActivity() {
                 outlineSpotShadowColor = Color.rgb(120, 120, 120)
             }
             isClickable = true
-            contentDescription = "展开侧边栏"
+            contentDescription = "展开侧边栏，拖动可换位置"
         }
         if (sideBarExpanded) sideHandle.visibility = View.GONE
         var sideExpanded = sideBarExpanded
@@ -722,11 +748,13 @@ class VsuMainActivity : AppCompatActivity() {
             val gen = ++sideAnimGen
             sidePanel.animate().cancel()
             sideHandle.animate().cancel()
+            val offX = when (sideEdge) { "left" -> -dp(110).toFloat(); "right" -> dp(110).toFloat(); else -> 0f }
+            val offY = when (sideEdge) { "top" -> -dp(110).toFloat(); "bottom" -> dp(110).toFloat(); else -> 0f }
             if (expand) {
                 sidePanel.visibility = View.VISIBLE
-                sidePanel.translationX = dp(110).toFloat()
+                sidePanel.translationX = offX; sidePanel.translationY = offY
                 sidePanel.alpha = 0f
-                sidePanel.animate().translationX(0f).alpha(1f)
+                sidePanel.animate().translationX(0f).translationY(0f).alpha(1f)
                     .setDuration(380)
                     .setInterpolator(
                         android.view.animation.OvershootInterpolator(0.9f)
@@ -734,8 +762,8 @@ class VsuMainActivity : AppCompatActivity() {
                 for (i in 0 until sidePanel.childCount) {
                     val child = sidePanel.getChildAt(i)
                     child.alpha = 0f
-                    child.translationX = dp(28).toFloat()
-                    child.animate().alpha(1f).translationX(0f)
+                    child.translationX = offX * 0.25f; child.translationY = offY * 0.25f
+                    child.animate().alpha(1f).translationX(0f).translationY(0f)
                         .setStartDelay(40L + i * 45L)
                         .setDuration(300)
                         .setInterpolator(
@@ -746,7 +774,7 @@ class VsuMainActivity : AppCompatActivity() {
                     .withEndAction { if (gen == sideAnimGen && sideExpanded) sideHandle.visibility = View.GONE }
                     .start()
             } else {
-                sidePanel.animate().translationX(dp(110).toFloat()).alpha(0f)
+                sidePanel.animate().translationX(offX).translationY(offY).alpha(0f)
                     .setDuration(280)
                     .setInterpolator(
                         android.view.animation.AccelerateInterpolator()
@@ -759,23 +787,48 @@ class VsuMainActivity : AppCompatActivity() {
                     .setStartDelay(80).setDuration(260).start()
             }
         }
-        sideHandle.setOnClickListener { setSideExpanded(true) }
-        // 向左滑动把手也可展开（侧边栏手势）
-        var handleDownX = 0f
-        var handleSwiped = false
-        sideHandle.setOnTouchListener { _, ev ->
+        // 点按展开；拖动把手到任意位置松手吸附最近一边并持久化
+        var handleDownX = 0f; var handleDownY = 0f
+        var handleDragging = false
+        sideHandle.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
-                    handleDownX = ev.rawX; handleSwiped = false; false
+                    handleDownX = ev.rawX; handleDownY = ev.rawY
+                    handleDragging = false
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    true
                 }
                 android.view.MotionEvent.ACTION_MOVE -> {
-                    if (!handleSwiped && handleDownX - ev.rawX > dp(16)) {
-                        handleSwiped = true
-                        setSideExpanded(true); true
-                    } else handleSwiped
+                    val dx = ev.rawX - handleDownX; val dy = ev.rawY - handleDownY
+                    if (!handleDragging && kotlin.math.hypot(dx, dy) > dp(14)) {
+                        handleDragging = true
+                        v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                    }
+                    if (handleDragging) { v.translationX = dx; v.translationY = dy }
+                    true
                 }
                 android.view.MotionEvent.ACTION_UP,
-                android.view.MotionEvent.ACTION_CANCEL -> handleSwiped
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    if (!handleDragging) {
+                        if (ev.actionMasked == android.view.MotionEvent.ACTION_UP) setSideExpanded(true)
+                    } else {
+                        val dm = resources.displayMetrics
+                        val cx = ev.rawX; val cy = ev.rawY
+                        val dists = listOf(
+                            "left" to cx, "right" to (dm.widthPixels - cx),
+                            "top" to cy, "bottom" to (dm.heightPixels - cy)
+                        )
+                        val edge = dists.minByOrNull { it.second }!!.first
+                        val frac = if (edge == "left" || edge == "right")
+                            cy / dm.heightPixels else cx / dm.widthPixels
+                        VsuStore.setSideHandlePos(this, edge, frac)
+                        VsuStore.log(this, "侧边栏把手移到 $edge frac=$frac")
+                        toast("边栏已移到${when (edge) { "left" -> "左边"; "right" -> "右边"; "top" -> "上边"; else -> "下边" }}")
+                        showDesktop()
+                    }
+                    handleDragging = false
+                    true
+                }
                 else -> false
             }
         }
@@ -814,8 +867,9 @@ class VsuMainActivity : AppCompatActivity() {
                 contentDescription = "桌面第${i + 1}页"
                 setOnClickListener {
                     if (desktopPageIndex != i) {
+                        desktopSlideDir = if (i > desktopPageIndex) 1 else -1
                         desktopPageIndex = i
-                        refreshAll { refreshToTab(0) }
+                        showDesktop()
                     }
                 }
             })
@@ -825,21 +879,44 @@ class VsuMainActivity : AppCompatActivity() {
         // 侧边把手与展开面板覆盖在桌面之上、右缘偏上
         // （bottomMargin 使 CENTER_VERTICAL 整体上移约 72dp，
         // 不再太靠近屏幕中间；把手与面板同偏移保持中心对齐）
+        val dm = resources.displayMetrics
+        val panelLong = dp(364); val panelShort = dp(92)
         root.addView(sidePanel, FrameLayout.LayoutParams(-2, -2).apply {
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            rightMargin = dp(10)
-            bottomMargin = dp(72)
+            when (sideEdge) {
+                "left" -> { gravity = Gravity.START or Gravity.TOP; leftMargin = dp(10)
+                    topMargin = (sideFrac * dm.heightPixels - panelLong / 2).toInt()
+                        .coerceIn(dp(40), (dm.heightPixels - panelLong - dp(20)).coerceAtLeast(dp(40))) }
+                "top" -> { gravity = Gravity.TOP or Gravity.START; topMargin = statusBarHeight() + dp(8)
+                    leftMargin = (sideFrac * dm.widthPixels - panelLong / 2).toInt()
+                        .coerceIn(dp(8), (dm.widthPixels - panelLong - dp(8)).coerceAtLeast(dp(8))) }
+                "bottom" -> { gravity = Gravity.BOTTOM or Gravity.START; bottomMargin = dp(28)
+                    leftMargin = (sideFrac * dm.widthPixels - panelLong / 2).toInt()
+                        .coerceIn(dp(8), (dm.widthPixels - panelLong - dp(8)).coerceAtLeast(dp(8))) }
+                else -> { gravity = Gravity.END or Gravity.TOP; rightMargin = dp(10)
+                    topMargin = (sideFrac * dm.heightPixels - panelLong / 2).toInt()
+                        .coerceIn(dp(40), (dm.heightPixels - panelLong - dp(20)).coerceAtLeast(dp(40))) }
+            }
         })
-        root.addView(sideHandle, FrameLayout.LayoutParams(dp(22), dp(96)).apply {
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            rightMargin = dp(4)
-            bottomMargin = dp(72)
+        root.addView(sideHandle, FrameLayout.LayoutParams(
+            if (sideHorizontal) dp(96) else dp(22),
+            if (sideHorizontal) dp(22) else dp(96)
+        ).apply {
+            when (sideEdge) {
+                "left" -> { gravity = Gravity.START or Gravity.TOP; leftMargin = dp(4)
+                    topMargin = (sideFrac * dm.heightPixels - dp(48)).toInt().coerceAtLeast(dp(40)) }
+                "top" -> { gravity = Gravity.TOP or Gravity.START; topMargin = statusBarHeight() + dp(4)
+                    leftMargin = (sideFrac * dm.widthPixels - dp(48)).toInt().coerceAtLeast(dp(8)) }
+                "bottom" -> { gravity = Gravity.BOTTOM or Gravity.START; bottomMargin = dp(10)
+                    leftMargin = (sideFrac * dm.widthPixels - dp(48)).toInt().coerceAtLeast(dp(8)) }
+                else -> { gravity = Gravity.END or Gravity.TOP; rightMargin = dp(4)
+                    topMargin = (sideFrac * dm.heightPixels - dp(48)).toInt().coerceAtLeast(dp(40)) }
+            }
         })
         // 触摸热区加大到约 54x208dp（桌面右侧已预留边距，不挡右列图标）
         root.post {
             val r = android.graphics.Rect()
             sideHandle.getHitRect(r)
-            r.left -= dp(28); r.top -= dp(56); r.bottom += dp(56)
+            r.left -= dp(28); r.right += dp(28); r.top -= dp(28); r.bottom += dp(28)
             root.touchDelegate = android.view.TouchDelegate(r, sideHandle)
         }
         return root
@@ -1041,7 +1118,7 @@ class VsuMainActivity : AppCompatActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (!inDesktop) showDesktop() else super.onBackPressed()
+        if (!inDesktop) refreshAll { showDesktop() } else super.onBackPressed()
     }
 
     /** 卡片式加载弹窗：旋转小圆圈 + 「正在加载」，完成变「加载完成」。 */
@@ -1560,7 +1637,7 @@ class VsuMainActivity : AppCompatActivity() {
     // ---------- 分身页 ----------
     private fun clonesPage(direct: Boolean = false): View {
         val (scroll, col) = scrollPage("分身", "点击启动 · 长按管理模式与模块", direct)
-        if (direct) col.addView(actionButton("← 返回桌面") { showDesktop() })
+        if (direct) col.addView(actionButton("← 返回桌面") { refreshAll { showDesktop() } })
         col.addView(actionButton("＋ 添加应用", primary = true) { showAddPage(false, direct) })
         col.addView(actionButton("克隆管理器（自动获得 Root 并管理其他应用）") {
             showAddPage(true, direct)
@@ -1612,7 +1689,7 @@ class VsuMainActivity : AppCompatActivity() {
             scrollPage("添加应用", "选择本机应用克隆进沙盒", direct)
         }
         if (direct) {
-            col.addView(actionButton("← 返回桌面") { showDesktop() })
+            col.addView(actionButton("← 返回桌面") { refreshAll { showDesktop() } })
         } else {
             col.addView(actionButton("← 返回分身列表") { showTab(1) })
         }
@@ -1692,6 +1769,32 @@ class VsuMainActivity : AppCompatActivity() {
         showSubPage(scroll, direct)
     }
 
+    /**
+     * v0.4.6：克隆成功后等引擎列表出现新分身（安装刚完成时列表可能
+     * 还是旧的，旧行为桌面不显示、退出重进才有），给它分配桌面槽位
+     * 并跳到所在页，回桌面即时可见。须在 io 线程调用。
+     */
+    private fun awaitCloneOnDesktop(pkg: String, userId: Int) {
+        var list = loadClones()
+        var tries = 0
+        while (list.none { it.pkg == pkg && it.userId == userId } && tries < 12) {
+            Thread.sleep(250)
+            list = loadClones(); tries++
+        }
+        clones = list
+        val key = "$pkg@$userId"
+        val slots = VsuStore.desktopSlots(this).toMutableMap()
+        if (slots[key] == null) {
+            val used = slots.values.toSet()
+            var free = 0
+            while (free in used) free++
+            slots[key] = free
+            VsuStore.setDesktopSlots(this, slots)
+        }
+        desktopPageIndex = (slots[key] ?: 0) / 20
+        VsuStore.log(this, "克隆后桌面定位 $key 槽位=${slots[key]} 页=${desktopPageIndex + 1} 列表含=${list.any { it.key == key }}")
+    }
+
     private fun cloneApp(app: HostApp) {
         val asManager = cloneAsManager
         cloneAsManager = false
@@ -1733,12 +1836,15 @@ class VsuMainActivity : AppCompatActivity() {
                     syncClone(app.pkg)
                 }
             }
+            if (result?.success == true && !asManager) awaitCloneOnDesktop(app.pkg, targetUser)
             if (result?.success != true && err == null) err = result?.msg ?: "未知错误"
             VsuStore.log(this, "克隆 ${app.pkg} -> ${result?.success} ${result?.msg ?: ""}")
             ui.post {
                 if (result?.success == true) {
                     toast("克隆成功")
-                    refreshAll { refreshToTab(1) }
+                    // 即时回桌面显示新分身，不用退出重进
+                    pageStale.fill(true)
+                    if (asManager) refreshAll { refreshToTab(1) } else showDesktop()
                 } else {
                     refreshAll { refreshToTab(1) }
                     errorDialog("克隆失败：${app.name}",
@@ -2146,7 +2252,7 @@ class VsuMainActivity : AppCompatActivity() {
     // ---------- 模块页（仅 XP 模块） ----------
     private fun modulesPage(direct: Boolean = false): View {
         val (scroll, col) = scrollPage("模块", "XP 模块 · 点击模块设置作用域", direct)
-        if (direct) col.addView(actionButton("← 返回桌面") { showDesktop() })
+        if (direct) col.addView(actionButton("← 返回桌面") { refreshAll { showDesktop() } })
         val xpCard = card()
         xpCard.addView(cardTitle("XP 模块（自动识别 ${xpModules.size} 个）"))
         xpCard.addView(subText("点击模块，勾选要注入的分身。"))
@@ -2627,6 +2733,7 @@ class VsuMainActivity : AppCompatActivity() {
                 }
                 if (result?.success == true) {
                     syncClone(result.packageName)
+                    awaitCloneOnDesktop(result.packageName, 0)
                     msg = "克隆成功：${result.packageName}"
                 } else msg = "克隆失败：${result?.msg ?: "未知错误"}"
             }
@@ -2637,7 +2744,8 @@ class VsuMainActivity : AppCompatActivity() {
                     errorDialog("导入克隆失败", "$msg\n\n完整日志在设置页「MikuSu 日志」，可一并回传。")
                 } else {
                     toast(msg)
-                    refreshAll { refreshToTab(1) }
+                    pageStale.fill(true)
+                    showDesktop()
                 }
             }
         }

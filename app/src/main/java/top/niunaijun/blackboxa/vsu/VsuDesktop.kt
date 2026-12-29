@@ -48,6 +48,7 @@ class DesktopGridView(
     private var lastY = 0f
     private var longPressed = false
     private var moved = false
+    private var swiping = false
     private var downItem: Item? = null
     private val handler = Handler(Looper.getMainLooper())
     private var longPressRunnable: Runnable? = null
@@ -133,7 +134,8 @@ class DesktopGridView(
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = ev.x; downY = ev.y; lastX = ev.x; lastY = ev.y
-                moved = false; longPressed = false
+                moved = false; longPressed = false; swiping = false
+                translationX = 0f
                 downItem = itemAtSlot(slotAt(ev.x, ev.y))
                 parent?.requestDisallowInterceptTouchEvent(true)
                 longPressRunnable?.let { handler.removeCallbacks(it) }
@@ -159,6 +161,20 @@ class DesktopGridView(
                     // 按住就拖也能在长按触发后直接跟手
                     moved = true
                 }
+                // v0.4.6：横向滑动优先翻页——长按触发前横移超阈值就取消
+                // 长按判定并进入翻页跟手，旧逻辑滑动稍慢就被长按拖动吞掉，
+                // 桌面页切不过去。图标上起手滑动同样翻页。
+                if (!longPressed && !swiping &&
+                    abs(dx) > dp(18) && abs(dx) > abs(dy) * 1.4f
+                ) {
+                    swiping = true
+                    longPressRunnable?.let { handler.removeCallbacks(it) }
+                }
+                if (swiping) {
+                    translationX = dx.coerceIn(-width * 0.6f, width * 0.6f)
+                    lastX = ev.x; lastY = ev.y
+                    return true
+                }
                 val item = dragItem
                 if (longPressed && item != null) {
                     val dv = item.view
@@ -181,6 +197,18 @@ class DesktopGridView(
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 longPressRunnable?.let { handler.removeCallbacks(it) }
+                if (swiping) {
+                    swiping = false
+                    val dx = ev.x - downX
+                    if (ev.actionMasked == MotionEvent.ACTION_UP && abs(dx) > dp(48)) {
+                        // 翻页：回调重建桌面到目标页（带滑入动画）
+                        onSwipePage?.invoke(if (dx < 0) 1 else -1)
+                    } else {
+                        animate().translationX(0f).setDuration(180).start()
+                    }
+                    downItem = null
+                    return true
+                }
                 val item = downItem
                 val drag = dragItem
                 if (longPressed && drag != null && item != null) {
