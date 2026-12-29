@@ -53,6 +53,8 @@ class DesktopGridView(
     private var longPressRunnable: Runnable? = null
     /** 点击桌面空白（无图标槽位）回调：用于明确收起侧边栏。 */
     var onBlankTap: (() -> Unit)? = null
+    /** 水平滑动翻页回调：-1 上一页，+1 下一页（v0.4.5 桌面分页）。 */
+    var onSwipePage: ((Int) -> Unit)? = null
 
     init {
         // 拖动时图标可越出网格边界，不被父级裁剪
@@ -200,6 +202,11 @@ class DesktopGridView(
                         // 长按未拖动：出菜单
                         item.onMenu?.invoke()
                     }
+                } else if (ev.actionMasked == MotionEvent.ACTION_UP &&
+                    abs(ev.x - downX) > dp(56) && abs(ev.x - downX) > abs(ev.y - downY) * 1.5f
+                ) {
+                    // 水平滑动翻页（圆点之外的主要切换方式）
+                    onSwipePage?.invoke(if (ev.x < downX) 1 else -1)
                 } else if (!moved && ev.actionMasked == MotionEvent.ACTION_UP) {
                     if (item != null) item.onClick.invoke()
                     else onBlankTap?.invoke()

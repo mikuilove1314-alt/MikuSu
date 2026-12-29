@@ -93,13 +93,17 @@ class VsuMainActivity : AppCompatActivity() {
     private val tabNames = listOf("首页", "分身", "模块", "超级用户", "设置")
     private val tabIcons = listOf("⌂", "▦", "⬢", "#", "⚙")
 
-    data class CloneApp(val name: String, val pkg: String, val icon: Drawable?)
+    data class CloneApp(val name: String, val pkg: String, val icon: Drawable?, val userId: Int = 0) {
+        val key: String get() = "$pkg@$userId"
+        val displayName: String get() = if (userId == 0) name else "$name·分身${userId + 1}"
+    }
     data class HostApp(val name: String, val pkg: String, val icon: Drawable?, val sourceDir: String, val cloned: Boolean)
 
     private var clones: List<CloneApp> = emptyList()
     private var hostApps: List<HostApp> = emptyList()
     private var xpModules: List<XpModule> = emptyList()
     private var cloneAsManager = false
+    private var desktopPageIndex = 0
     // v0.2.8 加载卡片弹窗：进入桌面/分身/添加时列表未就绪先转圈，
     // 加载完成变「加载完成」短暂显示后消失
     private var appsLoaded = false
@@ -541,28 +545,44 @@ class VsuMainActivity : AppCompatActivity() {
         })
         // 图标网格：槽位布局，长按拖动到任意格位（含空格）持久化
         val slots = VsuStore.desktopSlots(this).toMutableMap()
+        for (clone in clones) {
+            if (slots[clone.key] == null && clone.userId == 0) {
+                slots.remove(clone.pkg)?.let { slots[clone.key] = it }
+            }
+        }
         val used = slots.values.toMutableSet()
         var nextFree = 0
         for (clone in clones) {
-            val cur = slots[clone.pkg]
-            if (cur == null || cur !in 0 until 20 ||
-                clones.count { slots[it.pkg] == cur } > 1
-            ) {
+            val cur = slots[clone.key]
+            if (cur == null || cur < 0 || clones.count { slots[it.key] == cur } > 1) {
                 while (nextFree in used) nextFree++
-                slots[clone.pkg] = nextFree
+                slots[clone.key] = nextFree
                 used.add(nextFree)
             }
         }
+        val pageSize = 20
+        val pageCount = maxOf(2, ((slots.values.maxOrNull() ?: 0) + pageSize) / pageSize)
+        if (desktopPageIndex >= pageCount) desktopPageIndex = pageCount - 1
+        val page = desktopPageIndex
         val grid = DesktopGridView(this, cols = 4, rows = 5) { newSlots ->
-            VsuStore.setDesktopSlots(this, newSlots)
+            val merged = slots.toMutableMap()
+            for ((k, v) in newSlots) merged[k] = page * pageSize + v
+            VsuStore.setDesktopSlots(this, merged)
             toast("桌面顺序已保存")
         }
-        grid.setItems(clones.map { clone ->
+        grid.onSwipePage = { dir ->
+            val target = (desktopPageIndex + dir).coerceIn(0, pageCount - 1)
+            if (target != desktopPageIndex) {
+                desktopPageIndex = target
+                refreshAll { refreshToTab(0) }
+            }
+        }
+        grid.setItems(clones.filter { (slots[it.key] ?: 0) / pageSize == page }.map { clone ->
             DesktopGridView.Item(
-                key = clone.pkg,
-                slot = slots[clone.pkg] ?: 0,
+                key = clone.key,
+                slot = (slots[clone.key] ?: 0) % pageSize,
                 view = desktopIcon(
-                    clone.name, clone.icon, null,
+                    clone.displayName, clone.icon, null,
                     manager = VsuStore.isManager(this, clone.pkg),
                     labelColor = fg,
                     onClick = {}, onLong = null
@@ -779,12 +799,28 @@ class VsuMainActivity : AppCompatActivity() {
                 System.currentTimeMillis() - sideBarExpandedAt > 800
             ) setSideExpanded(false)
         }
-        // 页指示圆点：固定最底部居中
-        col.addView(TextView(this).apply {
-            text = "● ○"
-            textSize = 8f; setTextColor(fgSub); gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, dp(2))
-        })
+        // 页指示圆点：固定最底部居中，可点按切换分页（v0.4.5）
+        val dots = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(2))
+        }
+        for (i in 0 until pageCount) {
+            dots.addView(TextView(this).apply {
+                text = if (i == page) "●" else "○"
+                textSize = 10f; setTextColor(fgSub); gravity = Gravity.CENTER
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                isClickable = true
+                contentDescription = "桌面第${i + 1}页"
+                setOnClickListener {
+                    if (desktopPageIndex != i) {
+                        desktopPageIndex = i
+                        refreshAll { refreshToTab(0) }
+                    }
+                }
+            })
+        }
+        col.addView(dots)
         root.addView(col, FrameLayout.LayoutParams(-1, -1))
         // 侧边把手与展开面板覆盖在桌面之上、右缘偏上
         // （bottomMargin 使 CENTER_VERTICAL 整体上移约 72dp，
@@ -1078,6 +1114,7 @@ class VsuMainActivity : AppCompatActivity() {
             // v0.2.6：清理已删除分身残留的管理器/模式标志，
             // 重新普通添加不继承旧管理器身份
             VsuStore.migrateManagerFlags(this, clones.map { it.pkg }.toSet())
+            VsuStore.migrateWebViewResidue(this)
             hostApps = loadHostApps()
             xpModules = XpScanner.scan(this)
             // 宿主把模块 APK 复制进沙盒共享目录，分身进程靠副本加载
@@ -1105,18 +1142,24 @@ class VsuMainActivity : AppCompatActivity() {
 
     private fun loadClones(): List<CloneApp> = try {
         val core = BlackBoxCore.get()
-        (core.getInstalledApplications(0, 0) ?: emptyList()).map { ai ->
-            CloneApp(
-                name = try {
-                    BlackBoxCore.getPackageManager().getApplicationLabel(ai).toString()
-                } catch (_: Exception) { ai.packageName },
-                pkg = ai.packageName,
-                icon = try {
-                    BlackBoxCore.getPackageManager().getApplicationIcon(ai)
-                } catch (_: Exception) { null }
-            )
-        }.sortedBy { it.name.lowercase() }.also { list ->
-            VsuStore.writeCloneList(this, list.map { it.pkg })
+        val userIds = try {
+            core.users.map { it.id }.ifEmpty { listOf(0) }
+        } catch (_: Exception) { listOf(0) }
+        userIds.flatMap { uid ->
+            (core.getInstalledApplications(0, uid) ?: emptyList()).map { ai ->
+                CloneApp(
+                    name = try {
+                        BlackBoxCore.getPackageManager().getApplicationLabel(ai).toString()
+                    } catch (_: Exception) { ai.packageName },
+                    pkg = ai.packageName,
+                    icon = try {
+                        BlackBoxCore.getPackageManager().getApplicationIcon(ai)
+                    } catch (_: Exception) { null },
+                    userId = uid
+                )
+            }
+        }.sortedWith(compareBy({ it.name.lowercase() }, { it.userId })).also { list ->
+            VsuStore.writeCloneList(this, list.map { it.pkg }.distinct())
         }
     } catch (e: Exception) {
         VsuStore.log(this, "加载分身列表失败: ${e.message}")
@@ -1538,7 +1581,7 @@ class VsuMainActivity : AppCompatActivity() {
                 if (xpCount > 0) append(" · XP×$xpCount")
             }
             col.addView(appRow(
-                clone.name, clone.pkg, clone.icon, badge,
+                clone.displayName, clone.pkg, clone.icon, badge,
                 if (mode == VsuStore.MODE_ROOT) WARN else SUB,
                 onClick = { launchClone(clone) },
                 onLong = { cloneMenu(clone) }
@@ -1607,7 +1650,7 @@ class VsuMainActivity : AppCompatActivity() {
                 listBox.addView(appRow(
                     app.name, app.pkg, app.icon,
                     when {
-                        app.cloned -> "已克隆"
+                        app.cloned -> "再克隆一个"
                         asManager && app.pkg in KNOWN_MANAGERS ->
                             "管理器 · ${KNOWN_MANAGERS[app.pkg]}"
                         asManager -> "克隆管理器"
@@ -1635,8 +1678,6 @@ class VsuMainActivity : AppCompatActivity() {
                                     refreshAll { refreshToTab(1) }
                                 }
                             }
-                        } else if (app.cloned) {
-                            launchClone(CloneApp(app.name, app.pkg, app.icon))
                         } else cloneApp(app)
                     }
                 ))
@@ -1657,11 +1698,18 @@ class VsuMainActivity : AppCompatActivity() {
         toast("正在克隆 ${app.name}…")
         io.execute {
             var err: String? = null
+            val core = BlackBoxCore.get()
+            var targetUser = 0
+            while (try { core.isInstalled(app.pkg, targetUser) } catch (_: Exception) { false }) {
+                targetUser++
+            }
+            try { core.createUser(targetUser) } catch (_: Exception) {}
             val result = try {
                 // 注意：String 重载参数是包名（引擎内部查 sourceDir 并以
                 // installBySystem 安装，含 splitSourceDirs）；传路径会
                 // NameNotFound。v0.1 误传 sourceDir 导致克隆必失败。
-                BlackBoxCore.get().installPackageAsUser(app.pkg, 0)
+                if (targetUser == 0) VsuStore.clearWebViewData(this, app.pkg)
+                core.installPackageAsUser(app.pkg, targetUser)
             } catch (e: Exception) {
                 err = android.util.Log.getStackTraceString(e)
                 VsuStore.log(this, "克隆失败 ${app.pkg}: $err")
@@ -1749,7 +1797,7 @@ class VsuMainActivity : AppCompatActivity() {
             // injection evidence written during launch is in the tail.
             val logBefore = VsuStore.readLog(this).length
             var ok = try {
-                BlackBoxCore.get().launchApk(clone.pkg, 0)
+                BlackBoxCore.get().launchApk(clone.pkg, clone.userId)
             } catch (e: Exception) {
                 VsuStore.log(this, "启动失败 ${clone.pkg}: ${e.message}")
                 false
@@ -1757,14 +1805,14 @@ class VsuMainActivity : AppCompatActivity() {
             if (!ok) {
                 // 进程残留/刚被 stopPackage 时 launchIntent 可能为空：
                 // 停进程后重试一次，并把原因写进日志便于定位。
-                val installed = try { BlackBoxCore.get().isInstalled(clone.pkg, 0) } catch (_: Exception) { false }
+                val installed = try { BlackBoxCore.get().isInstalled(clone.pkg, clone.userId) } catch (_: Exception) { false }
                 val intent = try {
-                    BlackBoxCore.getBPackageManager().getLaunchIntentForPackage(clone.pkg, 0)
+                    BlackBoxCore.getBPackageManager().getLaunchIntentForPackage(clone.pkg, clone.userId)
                 } catch (_: Exception) { null }
                 VsuStore.log(this, "启动重试 ${clone.pkg} 已安装=$installed launchIntent=${intent != null} 管理器=${VsuStore.isManager(this, clone.pkg)} 模式=${VsuStore.mode(this, clone.pkg)}")
-                try { BlackBoxCore.get().stopPackage(clone.pkg, 0) } catch (_: Exception) {}
+                try { BlackBoxCore.get().stopPackage(clone.pkg, clone.userId) } catch (_: Exception) {}
                 Thread.sleep(400)
-                ok = try { BlackBoxCore.get().launchApk(clone.pkg, 0) } catch (e: Exception) {
+                ok = try { BlackBoxCore.get().launchApk(clone.pkg, clone.userId) } catch (e: Exception) {
                     VsuStore.log(this, "启动重试失败 ${clone.pkg}: ${e.message}"); false
                 }
             }
@@ -1794,14 +1842,14 @@ class VsuMainActivity : AppCompatActivity() {
                         tail.contains("注入完成 ${clone.pkg}") ||
                         tail.contains("分身启动 ${clone.pkg}")
                     alive = try {
-                        BlackBoxCore.isRunningApplication(clone.pkg, 0)
+                        BlackBoxCore.isRunningApplication(clone.pkg, clone.userId)
                     } catch (_: Exception) { true }
                     if (crashed || heartbeat) break
                     if (!alive && !started) {
                         // 再等一轮确认不是进程刚拉起的瞬时状态
                         Thread.sleep(1000)
                         alive = try {
-                            BlackBoxCore.isRunningApplication(clone.pkg, 0)
+                            BlackBoxCore.isRunningApplication(clone.pkg, clone.userId)
                         } catch (_: Exception) { true }
                         val tail2 = VsuStore.readLog(this).let {
                             if (it.length > logBefore) it.substring(logBefore)
@@ -1830,12 +1878,14 @@ class VsuMainActivity : AppCompatActivity() {
                         alive -> " 结论=启动成功(进程存活)"
                         else -> " 结论=已退出(无崩溃记录)"
                     })
-                if (crashed || silentExit) {
+                // v0.4.5 误报彻底解决：只有真闪退（有崩溃记录且从未
+                // 成功起来过）才弹窗；正常打开用完退出、静默退出只写
+                // 日志，绝不弹窗报错。
+                if (crashed && !successEvidence) {
                     ui.post {
                         errorDialog(
                             "启动后闪退：${clone.name}",
-                            "分身进程启动后已退出" +
-                                (if (crashed) "，崩溃栈已写入日志。" else "（无 Java 崩溃记录，可能是 native 层/加固壳直接杀进程）。") +
+                            "分身进程启动后闪退，崩溃栈已写入日志。" +
                                 "\n\n可尝试：给 MikuSu 开「所有文件访问」权限；" +
                                 "切换 Root 模式后重启分身；清除分身数据后重试。" +
                                 "\n点「查看日志」直达崩溃记录，截图回传即可定位。",
@@ -1865,7 +1915,8 @@ class VsuMainActivity : AppCompatActivity() {
 
     /** 已知带签名校验/加固壳、沙盒内可能拒绝启动的应用。 */
     private val HARD_CLONE_APPS = setOf(
-        "bin.mt.plus", "bin.mt.plus.canary", "bin.mt.signature"
+        "bin.mt.plus", "bin.mt.plus.canary", "bin.mt.signature",
+        "com.ss.android.ugc.aweme"
     )
 
     /**
@@ -1967,15 +2018,19 @@ class VsuMainActivity : AppCompatActivity() {
                     4 -> suPolicyDialog(clone)
                     5 -> confirm("清除数据", "清除「${clone.name}」分身的全部数据？") {
                         io.execute {
-                            try { BlackBoxCore.get().clearPackage(clone.pkg, 0) } catch (_: Exception) {}
+                            try { BlackBoxCore.get().clearPackage(clone.pkg, clone.userId) } catch (_: Exception) {}
+                            VsuStore.clearWebViewData(this, clone.pkg)
                             ui.post { toast("已清除") }
                         }
                     }
                     6 -> confirm("删除分身", "删除「${clone.name}」分身及其数据？") {
                         io.execute {
-                            try { BlackBoxCore.get().uninstallPackageAsUser(clone.pkg, 0) } catch (_: Exception) {}
-                            VsuStore.clearCloneConfig(this, clone.pkg)
-                            VsuStore.log(this, "删除分身 ${clone.pkg}")
+                            try { BlackBoxCore.get().uninstallPackageAsUser(clone.pkg, clone.userId) } catch (_: Exception) {}
+                            if (clones.none { it.pkg == clone.pkg && it.userId != clone.userId }) {
+                                VsuStore.clearWebViewData(this, clone.pkg)
+                                VsuStore.clearCloneConfig(this, clone.pkg)
+                            }
+                            VsuStore.log(this, "删除分身 ${clone.key}")
                             ui.post { refreshAll { refreshToTab(1) } }
                         }
                     }

@@ -264,6 +264,42 @@ object VsuStore {
         }
     }
 
+    /**
+     * v0.4.5：清理分身的 WebView 数据残留。
+     * 分身进程用 WebView.setDataDirectorySuffix("0:<pkg>:<process>")，
+     * 数据落在宿主私有目录 app_webview_* 下，不在分身数据目录内，
+     * 删分身/清数据时引擎删不到。残留的旧缓存/Cookie 会让重克隆后
+     * 登录验证页（如 QQ accounts.qq.com/safe/verify）报 ERR_CACHE_MISS。
+     */
+    fun clearWebViewData(ctx: Context, pkg: String) {
+        try {
+            val hostData = ctx.filesDir.parentFile ?: return
+            var removed = 0
+            hostData.listFiles()?.forEach { f ->
+                if (f.isDirectory && f.name.startsWith("app_webview") && f.name.contains(pkg)) {
+                    if (f.deleteRecursively()) removed++
+                }
+            }
+            if (removed > 0) log(ctx, "清理 WebView 残留 $pkg 目录=$removed")
+        } catch (_: Exception) {}
+    }
+
+    /** v0.4.5 一次性迁移：清掉历代分身 WebView 残留目录（宿主自身 app_webview 保留）。 */
+    fun migrateWebViewResidue(ctx: Context) {
+        if (get(ctx, "webview.clean.v045") == "1") return
+        try {
+            val hostData = ctx.filesDir.parentFile
+            var removed = 0
+            hostData?.listFiles()?.forEach { f ->
+                if (f.isDirectory && f.name.startsWith("app_webview_")) {
+                    if (f.deleteRecursively()) removed++
+                }
+            }
+            log(ctx, "WebView 残留迁移清理 目录=$removed")
+        } catch (_: Exception) {}
+        put(ctx, "webview.clean.v045", "1")
+    }
+
     /** 删除分身时清掉其全部 VSu 配置，重新添加是全新普通分身。 */
     fun clearCloneConfig(ctx: Context, pkg: String) {
         val p = load(ctx)
