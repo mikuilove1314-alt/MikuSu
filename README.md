@@ -16,6 +16,5 @@ MikuSu 为开源项目，源码地址：https://github.com/mikuilove1314-alt/Mik
 
 ## 文件
 
-- `MikuSu-v0.4.8.apk`：v0.4.8 安装包（arm64-v8a），见 Releases 附件（待手动上传）
-- `MikuSu-project.zip`：v0.4.8 源码包，见 Releases 附件（待手动上传）
-- 仓库内为 v0.4.8 源码文本；APK 与源码 zip 为二进制文件，通过 Releases 附件分发，不在仓库文件列表中。
+- `MikuSu-v0.4.8.apk`：v0.4.8 安装包（arm64-v8a），已发布于 [Releases](https://github.com/mikuilove1314-alt/MikuSu/releases/tag/v0.4.8)
+- 仓库内为 v0.4.8 源码文本；APK 为二进制文件，通过 Releases 附件分发，不在仓库文件列表中。
