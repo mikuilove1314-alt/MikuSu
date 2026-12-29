@@ -2,6 +2,8 @@ package de.robv.android.xposed
 
 import android.util.Log
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import de.robv.android.xposed.callbacks.XC_InitPackageResources
+import de.robv.android.xposed.callbacks.IXUnhook
 import java.lang.reflect.Constructor
 import java.lang.reflect.Field
 import java.lang.reflect.Member
@@ -50,6 +52,10 @@ abstract class XC_MethodHook(@JvmField val priority: Int = PRIORITY_DEFAULT) {
         private var result: Any? = null
         private var throwable: Throwable? = null
         private var returnEarly = false
+        private val extras = java.util.Collections.synchronizedMap(HashMap<String, Any?>())
+
+        fun getObjectExtra(key: String): Any? = extras[key]
+        fun setObjectExtra(key: String, extra: Any?) { extras[key] = extra }
 
         fun getResult(): Any? = result
         fun setResult(result: Any?) {
@@ -67,8 +73,9 @@ abstract class XC_MethodHook(@JvmField val priority: Int = PRIORITY_DEFAULT) {
         internal fun setThrowableInternal(t: Throwable?) { throwable = t }
     }
 
-    class Unhook(private val member: Member, private val pineUnhook: MethodHook.Unhook?) {
-        fun unhook() { try { pineUnhook?.unhook() } catch (_: Throwable) {} }
+    class Unhook(private val member: Member, private val pineUnhook: MethodHook.Unhook?, private val callback: XC_MethodHook? = null) : IXUnhook<XC_MethodHook> {
+        override fun unhook() { try { pineUnhook?.unhook() } catch (_: Throwable) {} }
+        override fun getCallback(): XC_MethodHook = callback ?: throw IllegalStateException("callback")
         fun getHookedMethod(): Member = member
     }
 }
@@ -86,6 +93,17 @@ abstract class XC_MethodReplacement(priority: Int = PRIORITY_DEFAULT) : XC_Metho
     }
 
     companion object {
+        @JvmStatic
+        fun returnConstant(result: Any?): XC_MethodReplacement = object : XC_MethodReplacement() {
+            override fun replaceHookedMethod(param: MethodHookParam): Any? = result
+        }
+
+        @JvmStatic
+        fun returnConstant(priority: Int, result: Any?): XC_MethodReplacement =
+            object : XC_MethodReplacement(priority) {
+                override fun replaceHookedMethod(param: MethodHookParam): Any? = result
+            }
+
         @JvmField
         val DO_NOTHING: XC_MethodReplacement = object : XC_MethodReplacement() {
             override fun replaceHookedMethod(param: MethodHookParam): Any? = null
@@ -119,6 +137,30 @@ object XposedBridge {
 
     /** 已成功注册的 hook 总数（v0.4.2 入口诊断：模块入口调用前后对比增量）。 */
     @Volatile @JvmField var hookCount: Int = 0
+    @JvmField val BOOTCLASSLOADER: ClassLoader? = null
+    private val unhooks = java.util.Collections.synchronizedMap(HashMap<Pair<Member, XC_MethodHook>, XC_MethodHook.Unhook>())
+    private val loadPackageCallbacks = java.util.Collections.synchronizedSet(mutableSetOf<XC_LoadPackage>())
+    private val initPackageResourcesCallbacks = java.util.Collections.synchronizedSet(mutableSetOf<XC_InitPackageResources>())
+    @JvmStatic fun unhookMethod(hookMethod: Member, callback: XC_MethodHook) { unhooks.remove(hookMethod to callback)?.unhook() }
+    @JvmStatic fun hookLoadPackage(callback: XC_LoadPackage): IXUnhook<XC_LoadPackage> {
+        loadPackageCallbacks.add(callback)
+        return object : IXUnhook<XC_LoadPackage> {
+            override fun unhook() { loadPackageCallbacks.remove(callback) }
+            override fun getCallback(): XC_LoadPackage = callback
+        }
+    }
+    @JvmStatic fun hookInitPackageResources(callback: XC_InitPackageResources): IXUnhook<XC_InitPackageResources> {
+        initPackageResourcesCallbacks.add(callback)
+        return object : IXUnhook<XC_InitPackageResources> {
+            override fun unhook() { initPackageResourcesCallbacks.remove(callback) }
+            override fun getCallback(): XC_InitPackageResources = callback
+        }
+    }
+    @JvmStatic fun isXposedEnabled(): Boolean = true
+    @JvmStatic fun dumpObject(obj: Any?): String = obj?.toString() ?: "null"
+    @JvmStatic fun getObjectClass(obj: Any?): Class<*>? = obj?.javaClass
+    @JvmStatic fun getClassLoader(): ClassLoader? = XposedBridge::class.java.classLoader
+
 
     @JvmStatic
     fun hookMethod(hookMethod: Member, callback: XC_MethodHook): XC_MethodHook.Unhook {
@@ -186,7 +228,7 @@ object XposedBridge {
                 "${t.javaClass.simpleName}: ${t.message}")
             throw t
         }
-        return XC_MethodHook.Unhook(hookMethod, unhook)
+        return XC_MethodHook.Unhook(hookMethod, unhook, callback).also { unhooks[hookMethod to callback] = it }
     }
 
     @JvmStatic
@@ -208,6 +250,14 @@ object XposedBridge {
         }
         return result
     }
+
+    @JvmStatic
+    fun deoptimizeMethod(method: Member) {
+        // Pine inline hook 不需要 ART 去优化；保留 API 兼容空实现。
+    }
+
+    @JvmStatic
+    fun getHookedMethod(callback: XC_MethodHook): Member? = null
 
     @JvmStatic
     @Throws(IllegalAccessException::class, java.lang.reflect.InvocationTargetException::class)
@@ -316,18 +366,18 @@ object XposedHelpers {
     @JvmStatic
     fun callMethod(obj: Any, methodName: String, vararg args: Any?): Any? {
         val types: Array<Class<*>> = args.map { (it?.javaClass ?: Any::class.java) as Class<*> }.toTypedArray()
-        val m = findMethodBestMatch(obj.javaClass, methodName, types)
+        val m = findMethodBestMatchInternal(obj.javaClass, methodName, types)
         return m.invoke(obj, *args)
     }
 
     @JvmStatic
     fun callStaticMethod(clazz: Class<*>, methodName: String, vararg args: Any?): Any? {
         val types: Array<Class<*>> = args.map { (it?.javaClass ?: Any::class.java) as Class<*> }.toTypedArray()
-        val m = findMethodBestMatch(clazz, methodName, types)
+        val m = findMethodBestMatchInternal(clazz, methodName, types)
         return m.invoke(null, *args)
     }
 
-    private fun findMethodBestMatch(clazz: Class<*>, name: String, types: Array<Class<*>>): Method {
+    private fun findMethodBestMatchInternal(clazz: Class<*>, name: String, types: Array<Class<*>>): Method {
         var c: Class<*>? = clazz
         while (c != null) {
             for (m in c.declaredMethods) {
@@ -430,13 +480,198 @@ object XposedHelpers {
     fun setStaticBooleanField(clazz: Class<*>, fieldName: String, value: Boolean) {
         findField(clazz, fieldName).setBoolean(null, value)
     }
+    @JvmStatic
+    fun findMethodExactIfExists(
+        clazz: Class<*>, methodName: String, vararg parameterTypes: Any
+    ): Method? = try { findMethodExact(clazz, methodName, *parameterTypes) } catch (_: Throwable) { null }
+
+    @JvmStatic
+    fun findMethodExactIfExists(
+        className: String, classLoader: ClassLoader?, methodName: String,
+        vararg parameterTypes: Any
+    ): Method? = try {
+        findMethodExact(className, classLoader, methodName, *parameterTypes)
+    } catch (_: Throwable) { null }
+
+    @JvmStatic
+    fun findConstructorExactIfExists(
+        clazz: Class<*>, vararg parameterTypes: Any
+    ): Constructor<*>? = try { findConstructorExact(clazz, *parameterTypes) } catch (_: Throwable) { null }
+
+    @JvmStatic
+    fun findFieldIfExists(clazz: Class<*>, fieldName: String): Field? =
+        try { findField(clazz, fieldName) } catch (_: Throwable) { null }
+
+    @JvmStatic
+    fun findMethodBestMatch(
+        clazz: Class<*>, methodName: String, vararg parameterTypes: Class<*>
+    ): Method = findMethodBestMatchInternal(clazz, methodName, arrayOf(*parameterTypes))
+
+    @JvmStatic
+    fun findMethodBestMatch(
+        className: String, classLoader: ClassLoader?, methodName: String,
+        vararg parameterTypes: Class<*>
+    ): Method = findMethodBestMatch(findClass(className, classLoader), methodName, *parameterTypes)
+
+    @JvmStatic
+    fun findMethodsByExactParameters(
+        clazz: Class<*>, returnType: Class<*>?, vararg parameterTypes: Class<*>
+    ): Array<Method> {
+        val result = mutableListOf<Method>()
+        var c: Class<*>? = clazz
+        while (c != null) {
+            for (m in c.declaredMethods) {
+                if (returnType != null && m.returnType != returnType) continue
+                if (m.parameterTypes.contentEquals(parameterTypes)) {
+                    result.add(m.apply { isAccessible = true })
+                }
+            }
+            c = c.superclass
+        }
+        return result.toTypedArray()
+    }
+
+    @JvmStatic
+    fun getFloatField(obj: Any, fieldName: String): Float = findField(obj.javaClass, fieldName).getFloat(obj)
+    @JvmStatic
+    fun setFloatField(obj: Any, fieldName: String, value: Float) { findField(obj.javaClass, fieldName).setFloat(obj, value) }
+    @JvmStatic
+    fun getDoubleField(obj: Any, fieldName: String): Double = findField(obj.javaClass, fieldName).getDouble(obj)
+    @JvmStatic
+    fun setDoubleField(obj: Any, fieldName: String, value: Double) { findField(obj.javaClass, fieldName).setDouble(obj, value) }
+    @JvmStatic
+    fun getShortField(obj: Any, fieldName: String): Short = findField(obj.javaClass, fieldName).getShort(obj)
+    @JvmStatic
+    fun setShortField(obj: Any, fieldName: String, value: Short) { findField(obj.javaClass, fieldName).setShort(obj, value) }
+    @JvmStatic
+    fun getByteField(obj: Any, fieldName: String): Byte = findField(obj.javaClass, fieldName).getByte(obj)
+    @JvmStatic
+    fun setByteField(obj: Any, fieldName: String, value: Byte) { findField(obj.javaClass, fieldName).setByte(obj, value) }
+    @JvmStatic
+    fun getCharField(obj: Any, fieldName: String): Char = findField(obj.javaClass, fieldName).getChar(obj)
+    @JvmStatic
+    fun setCharField(obj: Any, fieldName: String, value: Char) { findField(obj.javaClass, fieldName).setChar(obj, value) }
+    @JvmStatic
+    fun getStaticFloatField(clazz: Class<*>, fieldName: String): Float = findField(clazz, fieldName).getFloat(null)
+    @JvmStatic
+    fun setStaticFloatField(clazz: Class<*>, fieldName: String, value: Float) { findField(clazz, fieldName).setFloat(null, value) }
+    @JvmStatic
+    fun getStaticDoubleField(clazz: Class<*>, fieldName: String): Double = findField(clazz, fieldName).getDouble(null)
+    @JvmStatic
+    fun setStaticDoubleField(clazz: Class<*>, fieldName: String, value: Double) { findField(clazz, fieldName).setDouble(null, value) }
+    @JvmStatic
+    fun getStaticLongField(clazz: Class<*>, fieldName: String): Long = findField(clazz, fieldName).getLong(null)
+    @JvmStatic
+    fun setStaticLongField(clazz: Class<*>, fieldName: String, value: Long) { findField(clazz, fieldName).setLong(null, value) }
+    @JvmStatic
+    fun getStaticShortField(clazz: Class<*>, fieldName: String): Short = findField(clazz, fieldName).getShort(null)
+    @JvmStatic
+    fun setStaticShortField(clazz: Class<*>, fieldName: String, value: Short) { findField(clazz, fieldName).setShort(null, value) }
+    @JvmStatic
+    fun getStaticByteField(clazz: Class<*>, fieldName: String): Byte = findField(clazz, fieldName).getByte(null)
+    @JvmStatic
+    fun setStaticByteField(clazz: Class<*>, fieldName: String, value: Byte) { findField(clazz, fieldName).setByte(null, value) }
+    @JvmStatic
+    fun getStaticCharField(clazz: Class<*>, fieldName: String): Char = findField(clazz, fieldName).getChar(null)
+    @JvmStatic
+    fun setStaticCharField(clazz: Class<*>, fieldName: String, value: Char) { findField(clazz, fieldName).setChar(null, value) }
+    @JvmStatic
+    fun getStaticObjectField(className: String, classLoader: ClassLoader?, fieldName: String): Any? =
+        getStaticObjectField(findClass(className, classLoader), fieldName)
+    @JvmStatic
+    fun setStaticObjectField(className: String, classLoader: ClassLoader?, fieldName: String, value: Any?) {
+        setStaticObjectField(findClass(className, classLoader), fieldName, value)
+    }
+
+
+    private val additionalInstanceFields = java.util.Collections.synchronizedMap(java.util.WeakHashMap<Any, MutableMap<String, Any?>>())
+    private val additionalStaticFields = java.util.Collections.synchronizedMap(HashMap<String, Any?>())
+
+    @JvmStatic fun setAdditionalInstanceField(obj: Any, key: String, value: Any?): Any? =
+        synchronized(additionalInstanceFields) {
+            val map = additionalInstanceFields.getOrPut(obj) { HashMap() }
+            val old = map[key]; map[key] = value; old
+        }
+    @JvmStatic fun getAdditionalInstanceField(obj: Any, key: String): Any? =
+        synchronized(additionalInstanceFields) { additionalInstanceFields[obj]?.get(key) }
+    @JvmStatic fun removeAdditionalInstanceField(obj: Any, key: String): Any? =
+        synchronized(additionalInstanceFields) { additionalInstanceFields[obj]?.remove(key) }
+    @JvmStatic fun setAdditionalStaticField(clazz: Class<*>, key: String, value: Any?): Any? =
+        synchronized(additionalStaticFields) { additionalStaticFields.put(clazz.name + "#" + key, value) }
+    @JvmStatic fun setAdditionalStaticField(className: String, classLoader: ClassLoader?, key: String, value: Any?): Any? =
+        setAdditionalStaticField(findClass(className, classLoader), key, value)
+    @JvmStatic fun getAdditionalStaticField(clazz: Class<*>, key: String): Any? =
+        synchronized(additionalStaticFields) { additionalStaticFields[clazz.name + "#" + key] }
+    @JvmStatic fun getAdditionalStaticField(className: String, classLoader: ClassLoader?, key: String): Any? =
+        getAdditionalStaticField(findClass(className, classLoader), key)
+    @JvmStatic fun removeAdditionalStaticField(clazz: Class<*>, key: String): Any? =
+        synchronized(additionalStaticFields) { additionalStaticFields.remove(clazz.name + "#" + key) }
+    @JvmStatic fun removeAdditionalStaticField(className: String, classLoader: ClassLoader?, key: String): Any? =
+        removeAdditionalStaticField(findClass(className, classLoader), key)
+
+    @JvmStatic fun findMethodExact(clazz: Class<*>, methodName: String, vararg parameterTypes: Class<*>): Method =
+        findMethodExact(clazz, methodName, *parameterTypes.map { it as Any }.toTypedArray())
+    @JvmStatic fun findMethodExact(className: String, classLoader: ClassLoader?, methodName: String, vararg parameterTypes: Class<*>): Method =
+        findMethodExact(findClass(className, classLoader), methodName, *parameterTypes)
+    @JvmStatic fun findConstructorExact(clazz: Class<*>, vararg parameterTypes: Class<*>): Constructor<*> =
+        findConstructorExact(clazz, *parameterTypes.map { it as Any }.toTypedArray())
+    @JvmStatic fun findConstructorExact(className: String, classLoader: ClassLoader?, vararg parameterTypes: Any): Constructor<*> =
+        findConstructorExact(findClass(className, classLoader), *parameterTypes)
+
+    @JvmStatic fun findFirstFieldByExactType(clazz: Class<*>, type: Class<*>): Field {
+        var c: Class<*>? = clazz
+        while (c != null) {
+            for (field in c.declaredFields) if (field.type == type) return field.apply { isAccessible = true }
+            c = c.superclass
+        }
+        throw NoSuchFieldError("$clazz type=$type")
+    }
+    @JvmStatic fun findFieldsByExactType(clazz: Class<*>, type: Class<*>): Array<Field> {
+        val result = mutableListOf<Field>(); var c: Class<*>? = clazz
+        while (c != null) {
+            for (field in c.declaredFields) if (field.type == type) result.add(field.apply { isAccessible = true })
+            c = c.superclass
+        }
+        return result.toTypedArray()
+    }
+    @JvmStatic fun findConstructorBestMatch(clazz: Class<*>, vararg parameterTypes: Class<*>): Constructor<*> {
+        for (ctor in clazz.declaredConstructors) {
+            if (ctor.parameterTypes.size != parameterTypes.size) continue
+            var ok = true
+            for (i in parameterTypes.indices) if (!wrap(ctor.parameterTypes[i]).isAssignableFrom(wrap(parameterTypes[i]))) { ok = false; break }
+            if (ok) return ctor.apply { isAccessible = true }
+        }
+        throw NoSuchMethodError("$clazz.<init>")
+    }
+    @JvmStatic fun findConstructorBestMatch(className: String, classLoader: ClassLoader?, vararg parameterTypes: Class<*>): Constructor<*> =
+        findConstructorBestMatch(findClass(className, classLoader), *parameterTypes)
+    @JvmStatic fun newInstance(clazz: Class<*>, parameterTypes: Array<Class<*>>, vararg args: Any?): Any =
+        findConstructorExact(clazz, *parameterTypes).newInstance(*args)
+    @JvmStatic fun incrementIntField(obj: Any, fieldName: String, inc: Int = 1): Int {
+        val value = getIntField(obj, fieldName) + inc; setIntField(obj, fieldName, value); return value
+    }
+    @JvmStatic fun incrementLongField(obj: Any, fieldName: String, inc: Long = 1L): Long {
+        val value = getLongField(obj, fieldName) + inc; setLongField(obj, fieldName, value); return value
+    }
+    @JvmStatic fun incrementStaticIntField(clazz: Class<*>, fieldName: String, inc: Int = 1): Int {
+        val value = getStaticIntField(clazz, fieldName) + inc; setStaticIntField(clazz, fieldName, value); return value
+    }
+    @JvmStatic fun incrementStaticLongField(clazz: Class<*>, fieldName: String, inc: Long = 1L): Long {
+        val value = getStaticLongField(clazz, fieldName) + inc; setStaticLongField(clazz, fieldName, value); return value
+    }
+    @JvmStatic fun decrementIntField(obj: Any, fieldName: String, dec: Int = 1): Int = incrementIntField(obj, fieldName, -dec)
+    @JvmStatic fun decrementLongField(obj: Any, fieldName: String, dec: Long = 1L): Long = incrementLongField(obj, fieldName, -dec)
+    @JvmStatic fun decrementStaticIntField(clazz: Class<*>, fieldName: String, dec: Int = 1): Int = incrementStaticIntField(clazz, fieldName, -dec)
+    @JvmStatic fun decrementStaticLongField(clazz: Class<*>, fieldName: String, dec: Long = 1L): Long = incrementStaticLongField(clazz, fieldName, -dec)
+
+
 }
 
 /** 资源 hook 桩：VSu 不支持资源 hook，接口存在避免模块类加载失败，回调不触发。 */
 interface IXposedHookInitPackageResources {
     class InitPackageResourcesParam {
         @JvmField var packageName: String = ""
-        @JvmField var res: android.content.res.Resources? = null
+        @JvmField var res: android.content.res.XResources? = null
     }
 
     @Throws(Throwable::class)
@@ -484,6 +719,7 @@ class XSharedPreferences private constructor(
             )
         }
     }
+    fun hasFileChanged(): Boolean = (prefFile?.lastModified() ?: 0L) != loadedMtime
     fun makeWorldReadable(): Boolean = true
     fun getFile(): java.io.File? = prefFile
 
