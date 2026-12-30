@@ -181,7 +181,7 @@ object VsuStore {
     fun writeManagerAppList(ctx: Context, apps: List<Pair<String, String>>) {
         try {
             managerAppListFile(ctx).writeText(
-                apps.distinctBy { it.first }
+                apps.distinctBy { it.first }.sortedBy { it.first }
                     .joinToString("\n") { "${it.first}\t${it.second}" } + "\n"
             )
         } catch (_: Exception) {
@@ -378,7 +378,7 @@ object VsuStore {
     /** 分身包名清单文件，供虚拟 shell 的 pm list packages 读取。 */
     fun cloneListFile(ctx: Context) = File(dir(ctx), "clones.txt")
     fun writeCloneList(ctx: Context, pkgs: List<String>) {
-        try { cloneListFile(ctx).writeText(pkgs.joinToString("\n") + "\n") } catch (_: Exception) {}
+        try { cloneListFile(ctx).writeText(pkgs.distinct().sorted().joinToString("\n") + "\n") } catch (_: Exception) {}
     }
 
     // ---- su 授权策略：allow / deny / ask ----

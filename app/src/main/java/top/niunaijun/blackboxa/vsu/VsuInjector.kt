@@ -80,6 +80,10 @@ object VsuInjector {
                         "将安装模拟=${mode == VsuStore.MODE_ROOT}"
                 )
             }
+            if (mode != VsuStore.MODE_ROOT) {
+                // 干净模式：普通分身不暴露虚拟 root 文件/路径
+                installCleanModeGuard(hostCtx, packageName)
+            }
             if (mode == VsuStore.MODE_ROOT) {
                 setupVirtualSu(hostCtx, packageName, activation)
                 if (packageName in KSU_MANAGER_PKGS) {
@@ -211,6 +215,52 @@ object VsuInjector {
         } catch (_: Throwable) {}
     }
 
+
+    /**
+     * 干净模式环境一致性（v0.4.9）：普通分身 Java 层扫描 root
+     * 文件/路径时答不存在，su/magisk/ksud 命令不暴露；仅授权
+     * Root 模式可见虚拟 root。native 直接 syscall 扫不到此层，
+     * 不保证不被强检测识别。
+     */
+    @Volatile private var cleanGuardDone = false
+    private fun installCleanModeGuard(hostCtx: Context, pkg: String) {
+        if (cleanGuardDone) return
+        cleanGuardDone = true
+        val rootPaths = listOf("/data/adb", "magisk", "ksud", "/ksu", "/ap/",
+            "supersu", "superuser", "/system/bin/su", "/system/xbin/su",
+            "/sbin/su", "busybox", "lspd", "zygisk")
+        try {
+            val exists = File::class.java.getDeclaredMethod("exists")
+            XposedBridge.hookMethod(exists, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    try {
+                        val path = (param.thisObject as? File)?.absolutePath ?: return
+                        if (rootPaths.any { path.contains(it, true) }) {
+                            param.setResult(false)
+                        }
+                    } catch (_: Throwable) {}
+                }
+            })
+            val start = ProcessBuilder::class.java.getDeclaredMethod("start")
+            XposedBridge.hookMethod(start, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    try {
+                        val pb = param.thisObject as? ProcessBuilder ?: return
+                        val cmd = pb.command().toMutableList()
+                        val base = cmd.firstOrNull()?.substringAfterLast('/') ?: return
+                        if (base in listOf("su", "magisk", "ksud", "apatch")) {
+                            cmd[0] = "/system/bin/false"
+                            pb.command(cmd)
+                        }
+                    } catch (_: Throwable) {}
+                }
+            })
+            VsuStore.log(hostCtx, "干净模式守卫已安装 $pkg：root 路径/命令不暴露")
+        } catch (t: Throwable) {
+            VsuStore.log(hostCtx, "干净模式守卫失败 $pkg: ${t.message}")
+        }
+    }
+
     private fun readConfig(application: Application, hostCtx: Context, pkg: String): Properties {
         // 优先读宿主最新配置，作用域修改即时生效；读不到（IO 重定向）再用快照
         try {
@@ -244,10 +294,28 @@ object VsuInjector {
     }
 
     /** 把 assets 里的 su/id/whoami 等脚本释放到宿主 bin 目录并设可执行。 */
-    fun ensureBinaries(ctx: Context): File {
-        val bin = VsuStore.binDir(ctx)
-        for (name in listOf("su", "id", "whoami", "hostname", "mount", "ksud",
-            "pm", "am", "cmd", "settings", "dumpsys", "magisk", "apatch")) {
+    /** 管理器 flavor：KSU 环境绝不暴露 magisk/apatch 命令与目录，
+     * 否则 KSU 模块页判定「因与 Magisk 有冲突，所有模块不可用」。 */
+    fun managerFlavor(pkg: String): String = when {
+        pkg in KSU_MANAGER_PKGS -> "ksu"
+        pkg == "com.topjohnwu.magisk" -> "magisk"
+        pkg == "me.bmax.apatch" -> "apatch"
+        else -> "ksu"
+    }
+
+    fun ensureBinaries(ctx: Context, flavor: String = "ksu"): File {
+        val bin = File(VsuStore.binDir(ctx).parentFile, "bin-$flavor").apply { mkdirs() }
+        val extra = when (flavor) {
+            "magisk" -> listOf("magisk")
+            "apatch" -> listOf("apatch")
+            else -> listOf("ksud")
+        }
+        // 清掉旧版混放的冲突命令
+        for (stale in listOf("magisk", "apatch", "ksud")) {
+            if (stale !in extra) File(bin, stale).delete()
+        }
+        for (name in listOf("su", "id", "whoami", "hostname", "mount",
+            "pm", "am", "cmd", "settings", "dumpsys") + extra) {
             val out = File(bin, name)
             try {
                 ctx.assets.open("vsu/bin/$name").use { input ->
@@ -265,7 +333,7 @@ object VsuInjector {
     private fun setupVirtualSu(
         hostCtx: Context, pkg: String, activation: String = VsuStore.ACT_LKM
     ) {
-        val bin = ensureBinaries(hostCtx)
+        val bin = ensureBinaries(hostCtx, managerFlavor(pkg))
         // 刷新策略文件，确保脚本读到最新授权
         VsuStore.syncToClone(hostCtx, pkg, null)
         val policy = File(VsuStore.dir(hostCtx), "su_policy.txt")
@@ -277,6 +345,7 @@ object VsuInjector {
         Os.setenv("VSU_SU_REQ", VsuStore.suReqDir(hostCtx).absolutePath, true)
         Os.setenv("VSU_ROOT_HOME", VsuStore.rootHome(hostCtx).absolutePath, true)
         Os.setenv("VSU_CLONES", VsuStore.cloneListFile(hostCtx).absolutePath, true)
+        Os.setenv("VSU_MANAGER_APPS", VsuStore.managerAppListFile(hostCtx).absolutePath, true)
         Os.setenv("VSU_MGR",
             if (VsuStore.isManager(hostCtx, pkg)) "1" else "0", true)
         // 激活模式（lkm/gki）供管理器分身与虚拟 ksud 读取，默认 LKM
@@ -1016,15 +1085,19 @@ object VsuInjector {
         hostCtx: Context, pkg: String, application: Application
     ) {
         try {
-            val bin = ensureBinaries(hostCtx)
+            val flavor = managerFlavor(pkg)
+            val bin = ensureBinaries(hostCtx, flavor)
             val adb = File(VsuStore.rootHome(hostCtx), "data/adb").apply { mkdirs() }
-            for (d in listOf("modules", "magisk", "ap", "ksu")) {
-                File(adb, d).mkdirs()
+            File(adb, "modules").mkdirs()
+            // 只建本 flavor 目录，清掉其他管理器残留防冲突判定
+            val own = when (flavor) { "magisk" -> "magisk"; "apatch" -> "ap"; else -> "ksu" }
+            for (d in listOf("magisk", "ap", "ksu")) {
+                if (d == own) File(adb, d).mkdirs() else File(adb, d).deleteRecursively()
             }
             installKsuRootServiceHook(hostCtx, application)
             installFakeKsuService(hostCtx, application)
             installKsuAppListHook(hostCtx, application)
-            hookKsuFileAndExec(hostCtx, bin)
+            hookKsuFileAndExec(hostCtx, bin, flavor)
             val label = when (pkg) {
                 "com.topjohnwu.magisk" -> "Magisk"
                 "me.bmax.apatch" -> "APatch"
@@ -1054,10 +1127,13 @@ object VsuInjector {
         val modeLabel = if (lkm) "LKM" else "GKI"
         try {
             // 虚拟 /data/adb 目录结构（rootHome 下）+ ksud 脚本
-            val bin = ensureBinaries(hostCtx)
+            val bin = ensureBinaries(hostCtx, "ksu")
             val adb = File(VsuStore.rootHome(hostCtx), "data/adb").apply { mkdirs() }
             File(adb, "modules").mkdirs()
             File(adb, "ksu").mkdirs()
+            // v0.4.9：清 Magisk/APatch 残留，KSU 不再判冲突
+            File(adb, "magisk").deleteRecursively()
+            File(adb, "ap").deleteRecursively()
             try {
                 File(bin, "ksud").copyTo(File(adb, "ksud"), overwrite = true)
                 File(adb, "ksud").setExecutable(true, false)
@@ -1269,7 +1345,19 @@ object VsuInjector {
             installKsuRootServiceHook(hostCtx, application)
             installFakeKsuService(hostCtx, application)
             installKsuAppListHook(hostCtx, application)
-            hookKsuFileAndExec(hostCtx, bin)
+            installProfileDexScan(hostCtx, application)
+            hookKsuFileAndExec(hostCtx, bin, "ksu")
+            // 链路看门狗：15 秒后汇总各步计数，卡在哪步一目了然
+            Thread {
+                try {
+                    Thread.sleep(15000)
+                    VsuStore.log(hostCtx,
+                        "管理器报错链路[7] 看门狗汇总 getAppProfile次数=" +
+                        profileQueryCount.get() + " 列表查询次数=" +
+                        listQueryCount.get() + "（为0=管理器没走到该步，" +
+                        "看[1]-[5]停在哪）")
+                } catch (_: Throwable) {}
+            }.apply { isDaemon = true }.start()
             Log.i(TAG, "KSU 管理器激活模拟已安装 pkg=$pkg hooked=$hooked mode=$modeLabel")
             VsuStore.log(
                 hostCtx,
@@ -1342,6 +1430,7 @@ object VsuInjector {
     }
 
     private val profileQueryCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val listQueryCount = java.util.concurrent.atomic.AtomicInteger(0)
 
     /** 修补 Profile 对象字段（原 JNI 返回或 Unsafe 构造的都走这里）。 */
     private fun patchProfileFields(obj: Any, key: String?, uid: Int, allow: Boolean) {
@@ -1458,6 +1547,81 @@ object VsuInjector {
      * （名称/uid/sourceDir 齐全，图标可加载不挂起），
      * 并记录各阶段耗时与数量供日志定位卡点。
      */
+
+    /**
+     * v0.4.9 超级用户补强：Natives 类名混淆时按名 hook 全落空，
+     * 原 JNI getAppProfile 逐个 supercall 挂起=列表一直刷新。
+     * dex 全扫描按方法名 getAppProfile/setAppProfile（方法名通常
+     * 不混淆，JNI 注册需要）定位并 hook，日志写命中类。
+     */
+    @Volatile private var profileScanDone = false
+    private fun installProfileDexScan(hostCtx: Context, application: Application) {
+        if (profileScanDone) return
+        profileScanDone = true
+        Thread {
+            try {
+                var hits = 0
+                for (name in dexClassNames(application)) {
+                    val clazz = loadNoInit(application.classLoader, name) ?: continue
+                    for (m in clazz.declaredMethods) {
+                        val isGet = m.name.contains("getAppProfile", true) ||
+                            m.name.contains("getProfile", true)
+                        val isSet = m.name.contains("setAppProfile", true) ||
+                            m.name.contains("setProfile", true)
+                        if (!isGet && !isSet) continue
+                        if (m.returnType.isPrimitive && isGet) continue
+                        try {
+                            XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                                override fun beforeHookedMethod(param: MethodHookParam) {
+                                    try {
+                                        if (isSet) {
+                                            val profile = param.args?.firstOrNull()
+                                            val target = profileFieldString(profile,
+                                                "name", "key", "packageName", "pkg")
+                                            val allow = profileFieldBoolean(profile,
+                                                "allowSu", "allow_su", "allowRoot")
+                                            if (!target.isNullOrBlank() && allow != null) {
+                                                VsuStore.setSuPolicyFromManager(
+                                                    hostCtx, target, allow, application.packageName)
+                                            }
+                                            param.setResult(when (m.returnType) {
+                                                Boolean::class.javaPrimitiveType -> true
+                                                Int::class.javaPrimitiveType -> 0
+                                                else -> null
+                                            })
+                                        } else {
+                                            val key = param.args?.firstOrNull { it is String } as? String
+                                            val uid = (param.args?.firstOrNull { it is Int } as? Int) ?: 0
+                                            val allow = key != null &&
+                                                (VsuStore.suPolicy(hostCtx, key) == "allow" ||
+                                                    VsuStore.isManager(hostCtx, key) ||
+                                                    key in KSU_MANAGER_PKGS)
+                                            val n = profileQueryCount.incrementAndGet()
+                                            if (n == 1 || n % 20 == 0) {
+                                                VsuStore.log(hostCtx,
+                                                    "管理器报错链路[6] getAppProfile(dex扫描) 第${n}次 key=$key allow=$allow")
+                                            }
+                                            param.setResult(
+                                                buildProfileObject(m.returnType, key, uid, allow))
+                                        }
+                                    } catch (t: Throwable) {
+                                        VsuStore.log(hostCtx, "profile dex hook 失败: ${t.message}")
+                                    }
+                                }
+                            })
+                            hits++
+                            VsuStore.log(hostCtx,
+                                "管理器报错链路[6] dex扫描 profile命中 ${clazz.name}#${m.name}")
+                        } catch (_: Throwable) {}
+                    }
+                }
+                VsuStore.log(hostCtx, "管理器报错链路[6] dex扫描完成 profile hook数=$hits")
+            } catch (t: Throwable) {
+                VsuStore.log(hostCtx, "profile dex扫描失败: ${t.message}")
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
     @Volatile private var ksuAppListHooked = false
 
     private fun installKsuAppListHook(hostCtx: Context, application: Application) {
@@ -1571,6 +1735,7 @@ object VsuInjector {
                                     }
                                 }
                                 param.setResult(list)
+                                listQueryCount.incrementAndGet()
                                 VsuStore.log(
                                     hostCtx,
                                     "KSU 列表查询 ${m.declaringClass.simpleName}#${m.name}" +
@@ -1727,7 +1892,7 @@ object VsuInjector {
             hostCtx,
             "KSU 分身清单 引擎=$engineCount 共=${names.size} 兜底宿主清单=$fallback 包=${names.keys}"
         )
-        val result = names.entries.map { it.key to it.value }
+        val result = names.entries.map { it.key to it.value }.sortedBy { it.first }
         clonePkgsCache = result
         clonePkgsCacheAt = now
         return result
@@ -1893,10 +2058,15 @@ object VsuInjector {
             android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP.inv()
         ai.uid = 10000 + (index % 9000)
         if (ai.sourceDir.isNullOrBlank()) {
-            ai.sourceDir = application.applicationInfo.sourceDir
+            ai.sourceDir = "/data/app/$pkg/base.apk"
             ai.publicSourceDir = ai.sourceDir
         }
-        if (ai.dataDir.isNullOrBlank()) ai.dataDir = VsuStore.dir(hostCtx).absolutePath
+        // 数据目录归属一致：每应用自己的 /data/user/0/<pkg>，
+        // 不再全指向宿主目录（交叉验证不一致来源之一）
+        if (ai.dataDir.isNullOrBlank() ||
+            ai.dataDir == VsuStore.dir(hostCtx).absolutePath) {
+            ai.dataDir = "/data/user/0/$pkg"
+        }
         if (ai.targetSdkVersion <= 0) ai.targetSdkVersion = 35
         return ai
     }
@@ -2551,7 +2721,7 @@ object VsuInjector {
     }
 
     /** 管理器对 /data/adb/ksud 等文件的存在性检测与 ksud 命令执行重写到虚拟路径。 */
-    private fun hookKsuFileAndExec(hostCtx: Context, bin: File) {
+    private fun hookKsuFileAndExec(hostCtx: Context, bin: File, flavor: String = "ksu") {
         try {
             val exists = File::class.java.getDeclaredMethod("exists")
             XposedBridge.hookMethod(exists, object : XC_MethodHook() {
@@ -2559,12 +2729,22 @@ object VsuInjector {
                     try {
                         val f = param.thisObject as? File ?: return
                         val path = f.absolutePath
-                        if (path.startsWith("/data/adb/") &&
-                            (path.contains("ksud") || path.contains("modules") ||
-                                path.contains("/ksu") || path.contains("magisk") ||
-                                path.contains("/ap") || path.contains("lspd"))
-                        ) {
-                            param.setResult(true)
+                        if (path.startsWith("/data/adb/")) {
+                            // v0.4.9 根因：旧版对 magisk 路径也答 true，
+                            // KSU 据此判定与 Magisk 冲突模块全不可用。
+                            val own = when (flavor) {
+                                "magisk" -> path.contains("magisk")
+                                "apatch" -> path.contains("/ap")
+                                else -> path.contains("ksud") || path.contains("/ksu")
+                            }
+                            val other = path.contains("magisk") ||
+                                path.contains("/ap") || path.contains("ksud") ||
+                                path.contains("/ksu")
+                            if (own || path.contains("modules")) {
+                                param.setResult(true)
+                            } else if (other) {
+                                param.setResult(false)
+                            }
                         }
                     } catch (_: Throwable) {
                     }
@@ -2595,11 +2775,13 @@ object VsuInjector {
                             if (i == 0 && (cmd[i].contains("libmagisk") ||
                                     cmd[i].substringAfterLast('/') == "magisk")
                             ) {
-                                cmd[i] = File(bin, "magisk").absolutePath
+                                cmd[i] = if (flavor == "magisk")
+                                    File(bin, "magisk").absolutePath else "/system/bin/false"
                                 changed = true
                             }
                             if (i == 0 && cmd[i].substringAfterLast('/') == "apatch") {
-                                cmd[i] = File(bin, "apatch").absolutePath
+                                cmd[i] = if (flavor == "apatch")
+                                    File(bin, "apatch").absolutePath else "/system/bin/false"
                                 changed = true
                             }
                             // 管理器 shell 常写绝对路径 /system/bin/pm，

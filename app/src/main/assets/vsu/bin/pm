@@ -51,10 +51,12 @@ case "$1" in
       echo "$line"
       uid=$((uid+1))
     }
-    if [ -n "$CLONES" ] && [ -f "$CLONES" ]; then
-      while read -r p; do [ -n "$p" ] && emit "$p"; done < "$CLONES"
-    fi
-    emit "io.vsu.app"
+    # 与 PM 通道一致：分身 + 宿主应用清单去重同序输出
+    {
+      [ -n "$CLONES" ] && [ -f "$CLONES" ] && sort "$CLONES"
+      [ -n "${VSU_MANAGER_APPS:-}" ] && [ -f "$VSU_MANAGER_APPS" ] && cut -f1 "$VSU_MANAGER_APPS"
+      echo "io.vsu.app"
+    } | awk 'NF && !seen[$0]++' | while read -r p; do emit "$p"; done
     ;;
   path) echo "package:/data/app/$2/base.apk" ;;
   clear) mgmt clear "$2" ;;
